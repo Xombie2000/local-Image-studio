@@ -22,6 +22,7 @@ struct StudioStateTests {
         precondition(HelperPresentation.name(for: "qwen/qwen3-4b-2507") == "Qwen3 4B Instruct")
         precondition(HelperPresentation.name(for: "lms::qwen/qwen3-4b-2507") == "LMS — Qwen3 4B Instruct")
         precondition(HelperPresentation.name(for: "omlx::qwen/custom:thinking") == "oMLX — Custom:Thinking")
+        precondition(HelperPresentation.name(for: "ollama::qwen3:8b") == "Ollama — Qwen3:8B")
         precondition(!HelperPresentation.name(for: "qwen/qwen3-4b-2507").contains("6-bit"))
         precondition(HelperPresentation.name(for: "organization/custom-model") == "Custom Model")
         let missingMetrics = PromptHelperMetrics(model: "qwen/qwen3-4b-2507", tokensPerSecond: 0, timeToFirstToken: nil, tokenCount: 0, totalTime: nil)
@@ -62,6 +63,13 @@ struct StudioStateTests {
         store.promptHelper = PromptHelperAvailability(models: ["lms::server/exact-chat-id", "omlx::server/exact-chat-id"], available: true, model: "lms::server/exact-chat-id", notice: nil)
         store.restoreModelPreferences()
         precondition(store.helperModelID == "lms::server/exact-chat-id" && !store.helperUnavailable)
+        store.chooseHelper("omlx::server/exact-chat-id")
+        store.promptHelper = PromptHelperAvailability(models: ["omlx::server/exact-chat-id"], available: true, model: "omlx::server/exact-chat-id", notice: nil)
+        store.restoreModelPreferences()
+        precondition(store.helperModelID == "omlx::server/exact-chat-id" && !store.helperUnavailable)
+        store.promptHelper = PromptHelperAvailability(models: ["lms::server/exact-chat-id"], available: true, model: "lms::server/exact-chat-id", notice: nil)
+        store.restoreModelPreferences()
+        precondition(store.helperModelID == "omlx::server/exact-chat-id" && store.helperUnavailable)
         store.chooseImageModel("krea2_turbo")
         store.select(generation("krea-image", project: nil, model: "krea2_turbo"))
         store.editSelected()
@@ -101,6 +109,7 @@ struct StudioStateTests {
         precondition(deletedAtRestart.selectedProjectId == nil && deletedAtRestart.selectedGeneration == nil)
         defaults.removePersistentDomain(forName: suite)
         print("PASS: model and project preferences restored; All Images and deleted-project recovery")
+        checkVideoWorkspace()
         print("PASS: fit geometry, purpose filtering, independent selection and New Image state")
     }
 
@@ -232,4 +241,36 @@ struct StudioStateTests {
         store.newImage()
         print("PASS: exact visible prompt payload, enhance/edit/revert/Off/failure, repeated Enhance, and workspace isolation")
     }
+    @MainActor static func checkVideoWorkspace() {
+        let suite = "LocalImageStudio.VideoStateTests"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = StudioStore(defaults: defaults)
+        store.projects = [project("A"), project("B")]
+        let source = generation("source-image", project: "A")
+        store.generations = [source]
+        store.select(source)
+        store.animate()
+        precondition(store.mediaWorkspace == .videos)
+        precondition(store.videoDraft.sourceGenerationId == source.id)
+        precondition(store.videoDraft.referencePath == source.imagePath)
+        precondition(store.videoDraft.prompt == source.improvedPrompt)
+        store.selectProject("B")
+        store.reconcileProjectSelection()
+        precondition(store.mediaWorkspace == .videos && store.videoDraft.projectId == "B")
+        store.videoDraft.seed = 2602
+        store.videoDraft.randomSeed = false
+        let restarted = StudioStore(defaults: defaults)
+        precondition(restarted.mediaWorkspace == .videos)
+        precondition(restarted.videoDraft.seed == 2602 && restarted.videoDraft.projectId == "B")
+        store.projects = [project("A")]
+        store.reconcileProjectSelection()
+        precondition(store.mediaWorkspace == .videos && store.videoDraft.projectId == nil)
+        store.newVideo()
+        precondition(store.videoDraft.referencePath == nil && store.videoDraft.prompt.isEmpty)
+        precondition(store.generations.count == 1)
+        print("PASS: Animate lineage, video project selection, draft persistence and deleted-project recovery")
+    }
+
 }

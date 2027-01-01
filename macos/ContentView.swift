@@ -12,6 +12,9 @@ struct ContentView: View {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 210, ideal: 250, max: 330)
         } detail: {
+            if store.mediaWorkspace == .videos {
+                VideoWorkspaceView()
+            } else {
             HSplitView {
                 WorkspaceView().frame(minWidth: 350)
                 if store.showInspector {
@@ -19,11 +22,13 @@ struct ContentView: View {
                 }
             }
         }
-        ComposerView()
+        }
+        if store.mediaWorkspace == .images { ComposerView() }
         }
         .frame(minWidth: 940, minHeight: 680)
         .toolbar {
             ToolbarItem(placement: .navigation) {
+                if store.mediaWorkspace == .images {
                 HStack(spacing: 6) {
                     Text("Generate with:").font(.subheadline).foregroundStyle(.secondary)
                     Picker("Next generation model", selection: Binding(get: { store.workspace.modelId }, set: { store.chooseImageModel($0) })) {
@@ -35,6 +40,7 @@ struct ContentView: View {
                         .accessibilityLabel("Next generation model")
                     ModelResidencyButton()
                 }
+                } else { Text("Videos · LTX-2.5").font(.headline) }
             }
             ToolbarItem(placement: .status) {
                 if store.modelStatus.status == "loading" || store.activeJob?.phase == "loading" {
@@ -43,13 +49,16 @@ struct ContentView: View {
                         Text(store.activeJob.map { L10n.text($0.message) } ?? L10n.text("Loading image model…")).font(.caption)
                     }
                 } else {
-                    // Retain native toolbar spacing when the loading label is absent.
-                    Color.clear.frame(width: 1, height: 1).accessibilityHidden(true)
+                    if Bundle.main.object(forInfoDictionaryKey: "LISPreviewLibraryRoot") != nil {
+                        Text("Preview · Copied Library").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Color.clear.frame(width: 1, height: 1).accessibilityHidden(true)
+                    }
                 }
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button { store.exportImage() } label: { Label("Export", systemImage: "square.and.arrow.up") }
-                    .disabled(store.selectedGeneration == nil || store.selectedGeneration?.archived == true).help("Export Image (⌘E)")
+                    .disabled(store.mediaWorkspace == .images ? (store.selectedGeneration == nil || store.selectedGeneration?.archived == true) : (store.selectedVideo == nil || store.selectedVideo?.archived == true)).help("Export (⌘E)")
                 Button { store.showModels = true } label: { Label("Models", systemImage: "square.stack.3d.up") }.help("Manage Models")
                 Button { store.showInspector.toggle() } label: { Label("Inspector", systemImage: "sidebar.right") }.help("Toggle Inspector (⌘⌥I)")
             }
@@ -121,10 +130,14 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            Picker("Workspace", selection: $store.mediaWorkspace) {
+                Label("Images", systemImage: "photo").tag(MediaWorkspace.images)
+                Label("Videos", systemImage: "film").tag(MediaWorkspace.videos)
+            }.pickerStyle(.segmented).padding(.horizontal, 12).padding(.top, 12)
             Button {
-                store.newImage()
+                if store.mediaWorkspace == .videos { store.newVideo() } else { store.newImage() }
             } label: {
-                Label("New Image", systemImage: "plus")
+                Label(store.mediaWorkspace == .videos ? "New Video" : "New Image", systemImage: "plus")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(.bordered)
@@ -140,7 +153,7 @@ struct SidebarView: View {
                         DisclosureGroup(isExpanded: $store.projectsExpanded) {
                             VStack(spacing: 2) {
                                 Button { store.selectProject(nil) } label: {
-                                    Label("All Images", systemImage: "photo.on.rectangle")
+                                    Label(store.mediaWorkspace == .videos ? "All Videos" : "All Images", systemImage: "square.stack")
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }.buttonStyle(.plain).padding(6)
                                 ForEach(store.projects) { project in ProjectRow(project: project) }
@@ -157,6 +170,7 @@ struct SidebarView: View {
                             SidebarSectionLabel(title: "Projects", count: store.projects.count)
                         }
 
+                        if store.mediaWorkspace == .images {
                         DisclosureGroup(isExpanded: $store.historyExpanded) {
                             VStack(alignment: .leading, spacing: 10) {
                                 ForEach(store.visibleHistory) { generation in HistoryRow(generation: generation) }
@@ -174,6 +188,7 @@ struct SidebarView: View {
                             SidebarSectionLabel(title: "History", count: store.visibleHistory.count)
                         }
                         .id("project-history")
+                        }
                     }
                     .padding(12)
                 }
@@ -220,19 +235,22 @@ struct ProjectRow: View {
                         .foregroundStyle(project.archived ? .secondary : Color.accentColor)
                     Text(project.name).lineLimit(1)
                     Spacer(minLength: 0)
-                    Text("\(project.generationCount)").font(.caption2).foregroundStyle(.tertiary)
+                    Text("\(store.mediaWorkspace == .videos ? (project.videoCount ?? 0) : project.generationCount)").font(.caption2).foregroundStyle(.tertiary)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
             HStack(spacing: 6) {
                 if !project.archived {
-                    Button { store.newImage(in: project) } label: { Image(systemName: "photo.badge.plus") }
-                        .help(L10n.format("New image in %@", project.name)).accessibilityLabel(L10n.format("New image in %@", project.name))
+                    Button {
+                        if store.mediaWorkspace == .videos { store.selectProject(project.id); store.newVideo() }
+                        else { store.newImage(in: project) }
+                    } label: { Image(systemName: store.mediaWorkspace == .videos ? "video.badge.plus" : "photo.badge.plus") }
+                        .help(L10n.format(store.mediaWorkspace == .videos ? "New video in %@" : "New image in %@", project.name)).accessibilityLabel(L10n.format(store.mediaWorkspace == .videos ? "New video in %@" : "New image in %@", project.name))
                         .foregroundStyle(newImageHovered ? Color.accentColor : actionForeground)
                         .onHover { newImageHovered = $0 }
                 }
                 Button(role: .destructive) { store.requestDeleteProject(project) } label: { Image(systemName: "trash") }
                     .help(L10n.format("Delete project %@", project.name)).accessibilityLabel(L10n.format("Delete project %@", project.name))
-                    .disabled(store.activeJob != nil)
+                    .disabled(store.activeJob != nil || store.preparingGeneration || store.changingLibrary)
                     .foregroundStyle(deleteHovered ? Color.red : actionForeground)
                     .onHover { deleteHovered = $0 }
             }.buttonStyle(.plain)
@@ -310,6 +328,7 @@ struct HistoryRow: View {
             Button("Open") { store.select(generation) }
             Button("Fork") { store.select(generation); store.forkSelected() }
             Button("Edit") { store.select(generation); store.editSelected() }
+            Button("Animate Image") { store.animate(generation) }.disabled(generation.archived)
             Menu("Move to Project") {
                 Button("No Project") { store.select(generation); store.moveSelected(to: nil) }
                 Divider()
@@ -477,6 +496,7 @@ struct ActionBar: View {
             Button("Copy", systemImage: "doc.on.doc") { store.copyImage() }
                 .help("Copy Image (⌘C)")
             Button("Edit", systemImage: "pencil") { store.editSelected() }
+            Button("Animate", systemImage: "play.rectangle") { store.animate() }
             Button("Variation", systemImage: "dice") { store.variationSelected() }
             Button("Upscale", systemImage: "arrow.up.left.and.arrow.down.right") { store.showUpscaleNotice() }
             Spacer()
@@ -581,7 +601,7 @@ struct ComposerView: View {
                     .font(.body).scrollContentBackground(.hidden)
                     .frame(height: promptHeight).padding(3)
                     .focused($promptFocused).accessibilityLabel("Image prompt")
-                    .disabled(store.activeJob != nil)
+                    .disabled(store.activeJob != nil || store.preparingGeneration || store.changingLibrary)
             }
             .background(Color(nsColor: .textBackgroundColor))
             .clipShape(RoundedRectangle(cornerRadius: 7))
@@ -596,7 +616,7 @@ struct ComposerView: View {
             }
             .onPreferenceChange(PromptEditorWidthPreferenceKey.self) { promptEditorWidth = $0 }
             HStack(spacing: 10) {
-                HelperPicker().frame(maxWidth: 280).disabled(store.activeJob != nil || store.isEnhancing)
+                HelperPicker().frame(maxWidth: 280).disabled(store.activeJob != nil || store.isEnhancing || store.preparingGeneration || store.changingLibrary)
                 Button { Task { await store.enhancePrompt() } } label: {
                     HStack(spacing: 4) {
                         if store.isEnhancing { ProgressView().controlSize(.mini) }
@@ -605,7 +625,7 @@ struct ComposerView: View {
                     }
                 }
                 .help("Enhance the visible prompt, then review or edit before generating")
-                .disabled(store.activeJob != nil || store.isEnhancing || store.helperModelID == "off" || store.helperModelID.isEmpty || store.workspace.originalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(store.activeJob != nil || store.isEnhancing || store.preparingGeneration || store.changingLibrary || store.helperModelID == "off" || store.helperModelID.isEmpty || store.workspace.originalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Menu {
                     Picker("Strength", selection: Binding(get: { store.promptStrength }, set: { store.promptStrength = $0 })) {
                         Text("Light").tag("light"); Text("Normal").tag("normal"); Text("Strong").tag("strong")
@@ -618,10 +638,15 @@ struct ComposerView: View {
                 } else if store.helperUnavailable {
                     Text("Helper unavailable; Generate uses your prompt").font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
+                if store.preparingGeneration {
+                    ProgressView().controlSize(.mini)
+                    Text(L10n.text(store.translatingPrompt ? "Translating Japanese prompt…" : "Preparing generation…"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer(minLength: 0)
                 Button("Generate", systemImage: "photo") { Task { await store.generate() } }
                     .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
-                    .disabled(store.activeJob != nil || store.isEnhancing || store.workspace.originalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(store.activeJob != nil || store.isEnhancing || store.preparingGeneration || store.changingLibrary || store.workspace.originalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .controlSize(.small)
             if let notice = store.notice {
@@ -731,6 +756,11 @@ struct InspectorView: View {
                         Section("Prompt Helper") {
                             Text(HelperPresentation.name(for: gen.promptHelper.model ?? "")).font(.caption).textSelection(.enabled).help(gen.promptHelper.model ?? "")
                             HelperMetricsLabel(metrics: gen.promptHelper, includesModel: false)
+                        }
+                    }
+                    if gen.improvedPrompt != gen.originalPrompt {
+                        Section("Prompt sent to model") {
+                            Text(gen.improvedPrompt).font(.caption).textSelection(.enabled)
                         }
                     }
                     Button("Generation Settings") { store.selectedGeneration = nil; store.workspace.mode = .fork }

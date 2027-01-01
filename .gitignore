@@ -49,3 +49,7 @@ snapshots/
 *.pt
 *.pth
 *.gguf
+
+# Isolated native video preview
+preview-build/
+.preview-library/

@@ -2,7 +2,7 @@
 
 [English](README.md) | [日本語](README.ja.md)
 
-Local Image Studio is a native macOS image-generation workspace built for Apple Silicon. A SwiftUI front end manages a local Python inference service powered by [MFLUX](https://github.com/filipstrand/mflux) and Apple's [MLX](https://github.com/ml-explore/mlx). Generation, prompt enhancement, metadata, and image storage stay on the Mac; no cloud image-generation service is required.
+Local Image Studio is a native macOS image-generation workspace built for Apple Silicon. Swift manages the library and jobs, with local inference powered by [MFLUX](https://github.com/filipstrand/mflux) and Apple's [MLX](https://github.com/ml-explore/mlx). Generation, prompt enhancement, metadata, and image storage stay on the Mac; no cloud image-generation service is required.
 
 ![Local Image Studio showing its image library, editor, and local model controls](docs/verification/macos-polish/residency.png)
 
@@ -20,21 +20,32 @@ Local Image Studio is a native macOS image-generation workspace built for Apple 
 ## Architecture
 
 ```text
-SwiftUI application
-       │ authenticated HTTP on 127.0.0.1
-       ▼
-local Python service (backend_v2.py)
-       │ private stdin/stdout protocol
-       ▼
-persistent MFLUX worker → MLX → Apple Silicon GPU
+SwiftUI → Swift library, SQLite, model discovery and job management
+          ├── oMLX for Japanese translation and prompt enhancement
+          ├── MFLUX worker for FLUX, Krea and SeedVR2
+          └── LTX and FFmpeg for video
 ```
 
-The backend listens only on the loopback interface and requires a random token generated for each launch. Generation workers enable Hugging Face and Transformers offline modes. LM Studio (`127.0.0.1:1234`) and oMLX (`127.0.0.1:8000`) are contacted only when the optional local prompt-enhancement feature is used.
+Swift initializes and migrates SQLite, manages projects and archives, runs jobs and persists results. Opening the library requires no Python backend. Image inference uses a private stdin/stdout channel to the MFLUX worker. A Swift supervisor ties LTX to the app lifetime. With oMLX selected, Swift checks the local server and starts it as needed. Japanese prompts for Krea are translated even when enhancement is off.
+
+## Native video preview
+
+The same SwiftUI app now includes a Videos workspace for local LTX-2.5 text-to-video and image-to-video, an Animate action on images, AVKit playback, copied imports, persistent project metadata, cancellation, export and FFmpeg Lanczos 2× **non-AI** upscaling. LTX uses its existing isolated environment at `~/LTX25-MLX` (override with `LIS_LTX_ROOT`); no dependency or model installation occurs. AI video upscaling is not enabled.
+
+See the [video upscaling assessment](docs/ltx/AI_VIDEO_UPSCALING.md). To test safely with a copy of an existing library:
+
+```sh
+python3 scripts/prepare_video_preview.py
+./build_v2_app.sh --preview
+```
+
+The preview has its own bundle identifier and library. The preparation script refuses to overwrite a previous preview. Ordinary builds default to `--build-only`; installation requires explicit `--install`.
 
 ## Requirements
 
 - Apple Silicon Mac running macOS 13 or later
 - Apple Command Line Tools or Xcode with a mutually compatible Swift compiler and macOS SDK
+- Build dependencies via Homebrew `brew install libarchive libpng webp`
 - Python 3.10 or later
 - MFLUX 0.19.1 with MLX 0.32.2; the default executable is `~/.local/share/uv/tools/mflux/bin/python`
 - Locally cached weights for each generation model you choose to use
@@ -48,13 +59,17 @@ Model weights are not bundled. Generation does not automatically download FLUX o
 ```sh
 git clone https://github.com/Xombie2000/local-Image-studio.git
 cd local-Image-studio
+brew install libarchive libpng webp
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+export LIS_SWIFTC="$(xcrun --find swiftc)"
 ./build_v2_app.sh --build-only
 ```
 
-The build-only command creates `build/Local Image Studio.app` without changing `~/Applications`. To build and install the preview locally, run:
+The build-only command creates `build/Local Image Studio.app` without changing `~/Applications`. To build and install locally after reviewing the backup and migration plan, run:
 
 ```sh
-./build_v2_app.sh
+./build_v2_app.sh --install
 ```
 
 The install command preserves an existing app as `~/Applications/Local Image Studio v1.app` on the first replacement, then installs `~/Applications/Local Image Studio.app`. Because this preview is not Developer ID signed or notarized, macOS may require approval in System Settings on first launch.
@@ -65,7 +80,10 @@ The install command preserves an existing app as `~/Applications/Local Image Stu
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
 .venv/bin/python -m unittest discover -s tests -p 'test_*.py'
+export LIS_MFLUX_PYTHON="$PWD/.venv/bin/python"
 ./tests/run_swift_state_tests.sh
+./tests/run_native_backend_tests.sh
+./tests/run_inference_pipe_tests.sh
 ```
 
 The ordinary unit tests use temporary storage and fake workers, so they do not load or download model data. The inference and telemetry scripts under `tests/` are opt-in integration checks and require the configured MFLUX environment and local model caches.
@@ -82,7 +100,7 @@ Active projects are `.lisproject` packages. Archiving stores lossless WebP image
 ## Repository layout
 
 - `macos/` — SwiftUI application, models, store, localization, and property-list resources
-- `backend_v2.py` — local API, SQLite history, projects, jobs, and prompt-helper routing
+- `backend_v2.py` — legacy standalone HTTP service for compatibility tests, excluded from the app bundle
 - `mflux_worker.py` — persistent MFLUX generation and SeedVR2 worker
 - `build_v2_app.sh` — command-line build, bundle, icon, signing, and optional install flow
 - `tests/` — Python regression tests, Swift state tests, and opt-in local inference checks
@@ -94,7 +112,7 @@ The source in this repository is MIT licensed, but that does not grant rights to
 
 ## Release status
 
-The current target is a developer preview such as `v2.0.0-preview.1`. A general end-user release should additionally use Developer ID signing, Apple notarization, and a documented distribution/update process.
+The current target is a developer preview such as `v2.0.0-preview.2`. A general end-user release should additionally use Developer ID signing, Apple notarization, and a documented distribution/update process.
 
 ## License
 

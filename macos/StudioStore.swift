@@ -6,6 +6,17 @@ import UniformTypeIdentifiers
 final class StudioStore: ObservableObject {
     static let shared = StudioStore()
 
+    @Published var mediaWorkspace: MediaWorkspace = .images {
+        didSet { defaults.set(mediaWorkspace.rawValue, forKey: "mediaWorkspace") }
+    }
+    @Published var videos: [VideoAsset] = []
+    @Published var selectedVideo: VideoAsset?
+    @Published var videoCapabilities: VideoCapabilities?
+    @Published var videoDraft = VideoDraft() {
+        didSet { defaults.set(try? JSONEncoder().encode(videoDraft), forKey: "videoDraft") }
+    }
+    @Published var videoSubmitting = false
+    var visibleVideos: [VideoAsset] { videos.filter { selectedProjectId == nil || $0.projectId == selectedProjectId } }
     @Published var generations: [Generation] = []
     @Published var projects: [ProjectInfo] = []
     @Published var models: [ModelInfo] = []
@@ -33,7 +44,6 @@ final class StudioStore: ObservableObject {
     }
     var generationModels: [ModelInfo] { models.filter(\.supportsGeneration) }
     var helperUnavailable: Bool { helperModelID != "off" && !promptHelper.models.contains(helperModelID) }
-
     func chooseImageModel(_ id: String) {
         guard generationModels.contains(where: { $0.id == id }) else { return }
         let previousModel = workspace.modelId
@@ -49,12 +59,16 @@ final class StudioStore: ObservableObject {
     }
 
     func restoreModelPreferences() {
-        if !helperModelID.isEmpty, helperModelID != "off", !promptHelper.models.contains(helperModelID),
-           let migrated = promptHelper.models.first(where: { $0.hasSuffix("::\(helperModelID)") }) {
-            // v2.0.0-preview.1 stored LM Studio's bare model ID. Prefer the
-            // first matching provider (LMS discovery order) after upgrading.
-            helperModelID = migrated
+        // v2.0.0-preview.1 stored LM Studio's bare model ID. Migrate only that
+        // legacy form; preserve unavailable canonical selections so an oMLX
+        // choice can never silently switch to an LMS model with the same name.
+        if !helperModelID.isEmpty, helperModelID != "off", !promptHelper.models.contains(helperModelID) {
+            if !helperModelID.contains("::"),
+               let migrated = promptHelper.models.first(where: { $0.hasSuffix("::\(helperModelID)") }) {
+                helperModelID = migrated
+            }
         }
+        // Do not overwrite a user's stored choice when it is temporarily unavailable.
         if helperModelID.isEmpty, let preferred = promptHelper.model {
             helperModelID = promptImprovement ? preferred : "off"
         }
@@ -102,7 +116,8 @@ final class StudioStore: ObservableObject {
     let backend = BackendController.shared
     private var pollTask: Task<Void, Never>?
     private var selectionRevision = 0
-    private var preparingGeneration = false
+    @Published private(set) var preparingGeneration = false
+    @Published private(set) var translatingPrompt = false
 
     struct ProjectEditor: Identifiable {
         let id = UUID()
@@ -132,14 +147,33 @@ final class StudioStore: ObservableObject {
             workspace.quantization = 8
         }
         workspace.projectId = selectedProjectId
+        mediaWorkspace = MediaWorkspace(rawValue: defaults.string(forKey: "mediaWorkspace") ?? "images") ?? .images
+        if let data = defaults.data(forKey: "videoDraft"), let draft = try? JSONDecoder().decode(VideoDraft.self, from: data) { videoDraft = draft }
+    }
+
+    private func loadBootstrap() async throws -> BootstrapResponse {
+        let library = try await NativeLibrary.shared.snapshot()
+        let helpers = await NativePromptService.shared.discoverAvailability(
+            startOMLX: helperModelID.hasPrefix("omlx::") || helperModelID.isEmpty,
+            startLMS: helperModelID.hasPrefix("lms::") || (!helperModelID.isEmpty && helperModelID != "off" && !helperModelID.contains("::"))
+        )
+        return BootstrapResponse(videos: library.videos, videoCapabilities: LocalModels.video, models: LocalModels.discover(),
+                                 generations: library.generations, projects: library.projects, loras: try await NativeLibrary.shared.loras(),
+                                 activeJob: activeJob, modelStatus: modelStatus, promptHelper: helpers,
+                                 storage: StorageInfo(format: "Lossless PNG", archive: "Lossless WebP (method 6) inside ZIP"))
     }
 
     func load() async {
         isLoading = true
+        backend.onModelStatus = { [weak self] in self?.modelStatus = $0 }
         do {
-            let bootstrap: BootstrapResponse = try await backend.get("/api/bootstrap")
+            try await NativeLibrary.shared.initialize()
+            let bootstrap: BootstrapResponse = try await loadBootstrap()
             models = bootstrap.models
             generations = bootstrap.generations
+            videos = bootstrap.videos ?? []
+            videoCapabilities = bootstrap.videoCapabilities
+            if let current = selectedVideo { selectedVideo = videos.first { $0.id == current.id } }
             projects = bootstrap.projects
             loras = bootstrap.loras
             modelStatus = bootstrap.modelStatus
@@ -159,9 +193,12 @@ final class StudioStore: ObservableObject {
 
     func refresh() async {
         do {
-            let bootstrap: BootstrapResponse = try await backend.get("/api/bootstrap")
+            let bootstrap: BootstrapResponse = try await loadBootstrap()
             models = bootstrap.models
             generations = bootstrap.generations
+            videos = bootstrap.videos ?? []
+            videoCapabilities = bootstrap.videoCapabilities
+            if let current = selectedVideo { selectedVideo = videos.first { $0.id == current.id } }
             projects = bootstrap.projects
             loras = bootstrap.loras
             modelStatus = bootstrap.modelStatus
@@ -171,6 +208,7 @@ final class StudioStore: ObservableObject {
     }
 
     func newImage() {
+        mediaWorkspace = .images
         selectionRevision += 1
         clearEnhancement()
         promptFocusRequest += 1
@@ -203,6 +241,7 @@ final class StudioStore: ObservableObject {
     }
 
     func select(_ generation: Generation) {
+        mediaWorkspace = .images
         selectionRevision += 1
         clearEnhancement()
         promptImprovementNotice = nil
@@ -246,6 +285,11 @@ final class StudioStore: ObservableObject {
         }
         selectionRevision += 1
         selectedProjectId = id
+        if mediaWorkspace == .videos {
+            videoDraft.projectId = id.flatMap { value in projects.first { $0.id == value && !$0.archived }?.id }
+            selectedVideo = visibleVideos.first
+            return
+        }
         if let selected = selectedGeneration,
            let current = generations.first(where: { $0.id == selected.id }),
            id == nil || current.projectId == id {
@@ -293,9 +337,13 @@ final class StudioStore: ObservableObject {
         promptImprovementNotice = nil
         defer { isEnhancing = false }
         do {
-            let response: PromptEnhancementResponse = try await backend.post("/api/prompt/enhance", json: [
-                "prompt": original, "model_id": helperModelID, "strength": promptStrength
-            ])
+            let response: PromptEnhancementResponse
+            guard original.unicodeScalars.count <= 10_000 else { throw BackendError.message("The prompt is too long (10,000 character maximum).") }
+            if workspace.modelId == "krea2_turbo", NativePromptService.needsTranslation(original) {
+                response = try await NativePromptService.shared.enhanceJapanese(original, strength: promptStrength, selection: helperModelID)
+            } else {
+                response = try await NativePromptService.shared.enhance(original, selection: helperModelID, strength: promptStrength)
+            }
             lastHelperMetrics = response.promptHelper.hasDisplayMetrics ? response.promptHelper : nil
             guard revision == selectionRevision else { return }
             guard workspace.originalPrompt == original else {
@@ -340,6 +388,12 @@ final class StudioStore: ObservableObject {
     // Called after library reloads, moves, deletion and request preflight. Never
     // leave an old generation or deleted destination in an active project.
     func reconcileProjectSelection() {
+        if mediaWorkspace == .videos {
+            if let id = selectedProjectId, !projects.contains(where: { $0.id == id }) { selectedProjectId = nil }
+            if let id = videoDraft.projectId, !projects.contains(where: { $0.id == id && !$0.archived }) { videoDraft.projectId = nil }
+            if let current = selectedVideo { selectedVideo = videos.first { $0.id == current.id } }
+            return
+        }
         if let id = selectedProjectId, !projects.contains(where: { $0.id == id }) {
             recoverMissingProject()
             return
@@ -363,7 +417,7 @@ final class StudioStore: ObservableObject {
     }
 
     // Returns false on disappearance/archival; never silently retarget this click
-    // to All Images. The backend still validates races after this fresh snapshot.
+    // to All Images. The library rechecks the destination before saving.
     func validateGenerationDestination(projects currentProjects: [ProjectInfo], generations currentGenerations: [Generation]) -> Bool {
         let target = selectedProjectId ?? workspace.projectId
         projects = currentProjects
@@ -449,21 +503,37 @@ final class StudioStore: ObservableObject {
     }
 
     func generate() async {
-        guard activeJob == nil, !preparingGeneration, !isEnhancing else { return }
+        if mediaWorkspace == .videos { await generateVideo(); return }
+        guard libraryAvailable, !isEnhancing else { return }
         let prompt = workspace.originalPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else {
             errorMessage = L10n.text(workspace.mode == .edit ? "Describe what should change." : "Enter a prompt before generating.")
             return
         }
         preparingGeneration = true
-        defer { preparingGeneration = false }
+        defer { preparingGeneration = false; translatingPrompt = false }
         let revision = selectionRevision
         do {
-            let snapshot: BootstrapResponse = try await backend.get("/api/bootstrap")
+            let snapshot = try await NativeLibrary.shared.snapshot()
             guard revision == selectionRevision else { return }
             guard validateGenerationDestination(projects: snapshot.projects, generations: snapshot.generations) else { return }
             promptImprovementNotice = nil
-            let job: GenerationJob = try await backend.post("/api/generate", json: generationPayload())
+            var payload = generationPayload()
+            let source = workspace.originalPrompt
+            if workspace.modelId == "krea2_turbo", NativePromptService.needsTranslation(source) {
+                translatingPrompt = true
+                let (translated, metrics) = try await NativePromptService.shared.translate(source, selection: helperModelID)
+                translatingPrompt = false
+                guard revision == selectionRevision, workspace.originalPrompt == source else { return }
+                payload["prompt"] = translated
+                payload["pre_enhancement_prompt"] = source
+                var metadata: [String: Any] = ["model": metrics.model ?? NativePromptService.translationModel]
+                if let value = metrics.totalTime { metadata["total_time"] = value }
+                if let value = metrics.tokenCount { metadata["token_count"] = value }
+                if let value = metrics.tokensPerSecond { metadata["tokens_per_second"] = value }
+                payload["native_translation_metrics"] = metadata
+            }
+            let job: GenerationJob = try await backend.request(.generate, json: payload)
             activeJob = job
             poll(jobId: job.id, followSelection: selectionRevision == revision)
         } catch {
@@ -489,12 +559,19 @@ final class StudioStore: ObservableObject {
             "variant_count": workspace.variantCount,
             "prompt_is_final": true,
             "prompt_improvement": false,
-            "prompt_helper_model": helperModelID.isEmpty ? "off" : helperModelID,
+            // Send empty string (no preference) vs "off" (explicitly disabled).
+            // restoreModelPreferences() now preserves the user's persisted
+            // choice even when unavailable, so helperModelID will carry that
+            // canonical ID forward to the backend.
+            "prompt_helper_model": helperModelID.isEmpty ? "" : helperModelID,
             "prompt_improvement_strength": promptStrength,
             "model_retention": modelRetention,
             "lora_scale": workspace.loraScale,
         ]
         if let parentId = workspace.parentId { payload["parent_id"] = parentId }
+        if workspace.modelId == "krea2_turbo", let source = preEnhancementPrompt {
+            payload["pre_enhancement_prompt"] = source
+        }
         if let projectId = selectedProjectId ?? workspace.projectId { payload["project_id"] = projectId }
         if let reference = workspace.referenceGenerationId { payload["reference_generation_id"] = reference }
         if let data = workspace.referenceData { payload["reference_data"] = data }
@@ -510,7 +587,7 @@ final class StudioStore: ObservableObject {
             while !Task.isCancelled {
                 do {
                     try await Task.sleep(nanoseconds: 700_000_000)
-                    let job: GenerationJob = try await backend.get("/api/jobs/\(jobId)")
+                    let job: GenerationJob = try await backend.request(.job, json: ["id": jobId])
                     activeJob = job
                     if let status = job.modelStatus { modelStatus = status }
                     let followsWorkspace = followSelection && revision == selectionRevision
@@ -519,6 +596,11 @@ final class StudioStore: ObservableObject {
                     }
                     promptImprovementNotice = job.promptNotice
                     if job.state == "complete" {
+                        if let video = job.video {
+                            videos.removeAll { $0.id == video.id }
+                            videos.insert(video, at: 0)
+                            if mediaWorkspace == .videos { selectedVideo = video }
+                        }
                         let results = job.generations ?? job.generation.map { [$0] } ?? []
                         generations.insert(contentsOf: results.reversed(), at: 0)
                         if followsWorkspace, let first = results.first { select(first) }
@@ -529,8 +611,8 @@ final class StudioStore: ObservableObject {
                         await refreshStatus()
                         return
                     }
-                    if job.state == "error" {
-                        errorMessage = job.message
+                    if job.state == "error" || job.state == "cancelled" {
+                        if job.state == "error" { errorMessage = job.message }
                         activeJob = nil
                         await refreshStatus()
                         return
@@ -543,21 +625,26 @@ final class StudioStore: ObservableObject {
 
     func refreshStatus() async {
         do {
-            let status: StatusResponse = try await backend.get("/api/status")
+            let status: StatusResponse = try await backend.request(.status)
             modelStatus = status.modelStatus
         } catch {}
     }
 
     func unloadForMemoryPressure() async {
-        guard activeJob == nil else { return }
+        if let job = activeJob, job.kind == "video" || job.kind == "video_upscale" {
+            await cancelVideo()
+            errorMessage = L10n.text("Video processing stopped because macOS reported memory pressure. Free memory before trying again.")
+            return
+        }
+        guard activeJob == nil, backend.isReady else { return }
         do {
-            let response: UnloadResponse = try await backend.post("/api/model/unload")
+            let response: UnloadResponse = try await backend.request(.unload)
             modelStatus = response.modelStatus
             notice = L10n.text("Model unloaded because macOS reported memory pressure.")
         } catch {}
     }
 
-    struct UnloadResponse: Codable { let ok: Bool; let modelStatus: ModelRuntimeStatus }
+
 
     func chooseReferenceImage() {
         let panel = NSOpenPanel()
@@ -595,6 +682,7 @@ final class StudioStore: ObservableObject {
     }
 
     func exportImage() {
+        if mediaWorkspace == .videos { exportVideo(); return }
         guard let generation = selectedGeneration, let image = NSImage(contentsOfFile: generation.imagePath) else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = generation.filename
@@ -614,15 +702,33 @@ final class StudioStore: ObservableObject {
     }
 
     func revealImage() {
+        if mediaWorkspace == .videos { revealVideo(); return }
         guard let generation = selectedGeneration else { return }
-        Task {
-            do { let _: OKResponse = try await backend.post("/api/generations/\(generation.id)/reveal") }
-            catch { errorMessage = error.localizedDescription }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: generation.imagePath)])
+    }
+
+    @Published private(set) var changingLibrary = false
+    private var libraryAvailable: Bool {
+        activeJob == nil && !preparingGeneration && !videoSubmitting && !changingLibrary
+    }
+
+    private func reloadLibrary() async throws {
+        let snapshot = try await NativeLibrary.shared.snapshot()
+        projects = snapshot.projects
+        generations = snapshot.generations
+        videos = snapshot.videos
+        if let id = videoDraft.sourceGenerationId, generations.contains(where: { $0.id == id }) ||
+            !FileManager.default.fileExists(atPath: videoDraft.referencePath ?? "") {
+            let source = generations.first { $0.id == id }
+            videoDraft.referencePath = source?.imagePath
+            videoDraft.sourceGenerationId = source?.id
         }
+        if let video = selectedVideo { selectedVideo = videos.first { $0.id == video.id } }
+        reconcileProjectSelection()
     }
 
     func requestDeleteGeneration(_ target: Generation? = nil) {
-        guard activeJob == nil, let generation = target ?? selectedGeneration else { return }
+        guard activeJob == nil, !preparingGeneration, let generation = target ?? selectedGeneration else { return }
         confirmation = Confirmation(
             title: L10n.text("Delete Image?"),
             message: L10n.format("Delete “%@”? This removes its image file and metadata. Child images remain and are reattached to its parent.", String(generation.originalPrompt.prefix(100))),
@@ -632,14 +738,16 @@ final class StudioStore: ObservableObject {
 
     private func deleteGeneration(_ generation: Generation) {
         Task {
+            guard libraryAvailable else { return }
+            changingLibrary = true
+            defer { changingLibrary = false }
             do {
-                let _: OKResponse = try await backend.delete("/api/generations/\(generation.id)")
+                try await NativeLibrary.shared.delete(.image, id: generation.id)
                 generations.removeAll { $0.id == generation.id }
                 if selectedGeneration?.id == generation.id || workspace.parentId == generation.id || workspace.referenceGenerationId == generation.id {
                     newImage()
                 }
-                // Reload the backend's reattached lineage and project counts.
-                await refresh()
+                try await reloadLibrary()
             } catch { errorMessage = error.localizedDescription }
         }
     }
@@ -648,14 +756,17 @@ final class StudioStore: ObservableObject {
     func editProject(_ project: ProjectInfo) { projectEditor = ProjectEditor(projectId: project.id, name: project.name) }
 
     func saveProjectEditor(_ editor: ProjectEditor) {
+        guard activeJob == nil, !preparingGeneration else { return }
         Task {
+            guard libraryAvailable else { return }
+            changingLibrary = true
+            defer { changingLibrary = false }
             do {
-                let project: ProjectInfo
                 if let id = editor.projectId {
-                    project = try await backend.post("/api/projects/\(id)/rename", json: ["name": editor.name])
-                    if let index = projects.firstIndex(where: { $0.id == id }) { projects[index] = project }
+                    try await NativeLibrary.shared.renameProject(id, name: editor.name)
+                    try await reloadLibrary()
                 } else {
-                    project = try await backend.post("/api/projects", json: ["name": editor.name])
+                    let project = try await NativeLibrary.shared.createProject(name: editor.name)
                     activateCreatedProject(project)
                 }
                 projectEditor = nil
@@ -674,79 +785,90 @@ final class StudioStore: ObservableObject {
     func moveSelected(to projectId: String?) {
         guard let generation = selectedGeneration else { return }
         Task {
+            guard libraryAvailable else { return }
+            changingLibrary = true
+            defer { changingLibrary = false }
             do {
-                let value: Any = projectId ?? NSNull()
-                let moved: Generation = try await backend.post("/api/generations/\(generation.id)/move", json: ["project_id": value])
-                if let index = generations.firstIndex(where: { $0.id == moved.id }) { generations[index] = moved }
+                try await NativeLibrary.shared.move(.image, id: generation.id, to: projectId)
                 selectedProjectId = projectId
-                select(moved)
-                await refreshProjects()
+                try await reloadLibrary()
             } catch { errorMessage = error.localizedDescription }
         }
     }
 
     func archiveOrRestore(_ project: ProjectInfo) {
         Task {
+            guard libraryAvailable else { return }
+            changingLibrary = true
+            defer { changingLibrary = false }
             do {
-                let action = project.archived ? "restore" : "archive"
-                let updated: ProjectInfo = try await backend.post("/api/projects/\(project.id)/\(action)")
-                if let index = projects.firstIndex(where: { $0.id == updated.id }) { projects[index] = updated }
-                await refresh()
+                try await NativeLibrary.shared.setArchived(!project.archived, id: project.id)
+                try await reloadLibrary()
             } catch { errorMessage = error.localizedDescription }
         }
     }
 
     func requestDeleteProject(_ project: ProjectInfo) {
-        guard activeJob == nil, let project = projects.first(where: { $0.id == project.id }) else { return }
+        guard activeJob == nil, !preparingGeneration, let project = projects.first(where: { $0.id == project.id }) else { return }
         confirmation = Confirmation(
             title: L10n.format("Delete “%@”?", project.name),
-            message: L10n.format(
-                project.generationCount == 1 ? "Delete project message — one image" : "Delete project message — multiple images",
-                project.generationCount
-            ),
+            message: (project.videoCount ?? 0) > 0
+                ? L10n.format("Delete this project, %d images and %d video copies? Imported originals are preserved.", project.generationCount, project.videoCount ?? 0)
+                : L10n.format(project.generationCount == 1 ? "Delete project message — one image" : "Delete project message — multiple images", project.generationCount),
             destructive: true
         ) { [weak self] in self?.deleteProject(project) }
     }
 
     private func deleteProject(_ project: ProjectInfo) {
         Task {
+            guard libraryAvailable else { return }
+            changingLibrary = true
+            defer { changingLibrary = false }
             do {
-                let _: OKResponse = try await backend.delete("/api/projects/\(project.id)")
+                try await NativeLibrary.shared.deleteProject(project.id)
                 projects.removeAll { $0.id == project.id }
                 generations.removeAll { $0.projectId == project.id }
-                if selectedProjectId == project.id || selectedGeneration?.projectId == project.id || workspace.projectId == project.id {
+                videos.removeAll { $0.projectId == project.id }
+                if mediaWorkspace == .videos {
+                    if selectedProjectId == project.id { selectedProjectId = nil }
+                    if videoDraft.projectId == project.id { videoDraft.projectId = nil }
+                    if selectedVideo?.projectId == project.id { selectedVideo = nil }
+                } else if selectedProjectId == project.id || selectedGeneration?.projectId == project.id || workspace.projectId == project.id {
                     selectedProjectId = nil
                     newImage()
                 }
-                await refresh()
+                try await reloadLibrary()
             } catch { errorMessage = error.localizedDescription }
         }
     }
 
     func revealProject(_ project: ProjectInfo) {
         Task {
-            do { let _: OKResponse = try await backend.post("/api/projects/\(project.id)/reveal") }
+            do {
+                let url = try await NativeLibrary.shared.projectLocation(project.id)
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
             catch { errorMessage = error.localizedDescription }
         }
     }
 
     func revealModel(_ id: String) {
-        Task {
-            do { let _: OKResponse = try await backend.post("/api/models/\(id)/reveal") }
-            catch { errorMessage = error.localizedDescription }
+        guard let url = LocalModels.cache(id), NSWorkspace.shared.open(url) else {
+            errorMessage = L10n.text("Installed model not found.")
+            return
         }
     }
 
     func openLoRAFolder() {
         Task {
-            do { let _: OKResponse = try await backend.post("/api/loras/reveal") }
-            catch { errorMessage = error.localizedDescription }
+            let url = await NativeLibrary.shared.loraDirectory
+            NSWorkspace.shared.open(url)
         }
     }
 
     func installSeedVR2() async {
         do {
-            let _: OKResponse = try await backend.post("/api/models/seedvr2_7b/install")
+            let _: OKResponse = try await backend.request(.installSeedVR2)
             notice = L10n.text("SeedVR2 7B installation started in background.")
         } catch {
             errorMessage = error.localizedDescription
@@ -754,12 +876,8 @@ final class StudioStore: ObservableObject {
     }
 
     private func refreshProjects() async {
-        do {
-            let bootstrap: BootstrapResponse = try await backend.get("/api/bootstrap")
-            projects = bootstrap.projects
-            generations = bootstrap.generations
-            reconcileProjectSelection()
-        } catch {}
+        do { try await reloadLibrary() }
+        catch { errorMessage = error.localizedDescription }
     }
 
     func showUpscaleNotice() {
@@ -768,13 +886,15 @@ final class StudioStore: ObservableObject {
     }
 
     func performUpscale(job: UpscaleJob) async {
-        guard activeJob == nil else { return }
+        guard libraryAvailable else { return }
+        preparingGeneration = true
+        defer { preparingGeneration = false }
         showUpscaleSheet = false
         errorMessage = nil
         do {
             // The same job observer drives generation and upscale presentation.
             // SeedVR2's backend, lineage, metadata and cleanup remain unchanged.
-            let response: GenerationJob = try await backend.post("/api/upscale", json: job.requestPayload)
+            let response: GenerationJob = try await backend.request(.upscale, json: job.requestPayload)
             activeJob = response
             poll(jobId: response.id)
         } catch { errorMessage = error.localizedDescription }
@@ -817,5 +937,170 @@ final class StudioStore: ObservableObject {
 
     func generations(in section: HistorySection) -> [Generation] {
         generations.filter { group(for: $0) == section }
+    }
+}
+
+
+extension StudioStore {
+    func newVideo() {
+        mediaWorkspace = .videos
+        selectedVideo = nil
+        videoDraft.prompt = ""
+        videoDraft.referencePath = nil
+        videoDraft.sourceGenerationId = nil
+        videoDraft.projectId = selectedProjectId.flatMap { value in projects.first { $0.id == value && !$0.archived }?.id }
+    }
+
+    func animate(_ generation: Generation? = nil) {
+        guard let source = generation ?? selectedGeneration, !source.archived else { return }
+        newVideo()
+        videoDraft.prompt = source.improvedPrompt
+        videoDraft.referencePath = source.imagePath
+        videoDraft.sourceGenerationId = source.id
+        videoDraft.projectId = source.projectId
+        if source.height > source.width { videoDraft.width = 512; videoDraft.height = 960 }
+        else { videoDraft.width = 960; videoDraft.height = 512 }
+    }
+
+    func chooseVideoReference() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .tiff, .heic, .webP]
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url { attachVideoReference(url) }
+    }
+
+    func attachVideoReference(_ url: URL) {
+        guard url.isFileURL, NSImage(contentsOf: url) != nil else {
+            errorMessage = "Choose a readable local image."; return
+        }
+        videoDraft.referencePath = url.path
+        videoDraft.sourceGenerationId = nil
+    }
+
+    func generateVideo() async {
+        guard libraryAvailable else { return }
+        videoSubmitting = true
+        defer { videoSubmitting = false }
+        var payload: [String: Any] = ["prompt": videoDraft.prompt, "width": videoDraft.width,
+            "height": videoDraft.height, "duration": videoDraft.duration, "seed": videoDraft.randomSeed ? -1 : videoDraft.seed]
+        if let id = videoDraft.projectId { payload["project_id"] = id }
+        if let id = videoDraft.sourceGenerationId { payload["source_generation_id"] = id }
+        else if let path = videoDraft.referencePath { payload["reference_path"] = path }
+        do {
+            let job: GenerationJob = try await backend.request(.videoGenerate, json: payload)
+            activeJob = job
+            poll(jobId: job.id, followSelection: false)
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func cancelVideo() async {
+        guard let job = activeJob else { return }
+        do { let _: OKResponse = try await backend.request(.cancel, json: ["id": job.id]) }
+        catch { errorMessage = error.localizedDescription }
+    }
+
+    func upscaleVideo() async {
+        guard let video = selectedVideo, libraryAvailable else { return }
+        videoSubmitting = true
+        defer { videoSubmitting = false }
+        do {
+            let job: GenerationJob = try await backend.request(.videoUpscale, json: ["video_id": video.id])
+            activeJob = job
+            poll(jobId: job.id, followSelection: false)
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func importVideos() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie, .movie]
+        panel.allowsMultipleSelection = true
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("LTX25-MLX/outputs")
+        guard panel.runModal() == .OK else { return }
+        let urls = panel.urls
+        let project = videoDraft.projectId
+        Task {
+            guard libraryAvailable else { return }
+            videoSubmitting = true
+            defer { videoSubmitting = false }
+            do {
+                for url in urls {
+                    var payload: [String: Any] = ["path": url.path]
+                    if let project { payload["project_id"] = project }
+                    let video: VideoAsset = try await backend.request(.videoImport, json: payload)
+                    videos.removeAll { $0.id == video.id }
+                    videos.insert(video, at: 0)
+                    selectedVideo = video
+                }
+                await refreshProjects()
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    func reuseVideoSettings(_ video: VideoAsset) {
+        newVideo()
+        videoDraft.prompt = video.prompt
+        let factor = video.upscaleMethod == nil ? 1 : 2
+        let proposedWidth = max(256, (video.width / factor / 64) * 64)
+        let proposedHeight = max(256, (video.height / factor / 64) * 64)
+        let knownSizes = [(448,320), (960,512), (1280,704), (512,960), (704,1280), (768,768)]
+        if knownSizes.contains(where: { $0.0 == proposedWidth && $0.1 == proposedHeight }) {
+            videoDraft.width = proposedWidth; videoDraft.height = proposedHeight
+        } else {
+            videoDraft.width = video.height > video.width ? 512 : 960
+            videoDraft.height = video.height > video.width ? 960 : 512
+        }
+        videoDraft.duration = max(1, min(20, Int(video.duration.rounded())))
+        videoDraft.seed = video.seed ?? 42
+        videoDraft.randomSeed = video.seed == nil
+        videoDraft.referencePath = video.sourceImagePath
+        videoDraft.sourceGenerationId = nil
+        videoDraft.projectId = video.archived ? nil : video.projectId
+    }
+
+    func exportVideo() {
+        guard let video = selectedVideo, !video.archived else { return }
+        let panel = NSSavePanel()
+        let source = URL(fileURLWithPath: video.videoPath)
+        panel.allowedContentTypes = [UTType(filenameExtension: source.pathExtension) ?? .mpeg4Movie]
+        panel.nameFieldStringValue = source.lastPathComponent
+        guard panel.runModal() == .OK, let destination = panel.url, destination != source else { return }
+        do {
+            // NSSavePanel obtains overwrite consent; atomic write avoids partial exports.
+            let data = try Data(contentsOf: source, options: .mappedIfSafe)
+            try data.write(to: destination, options: .atomic)
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func revealVideo() {
+        guard let video = selectedVideo else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: video.videoPath)])
+    }
+
+    func moveVideo(to projectId: String?) {
+        guard let video = selectedVideo, activeJob == nil else { return }
+        Task {
+            guard libraryAvailable else { return }
+            changingLibrary = true
+            defer { changingLibrary = false }
+            do {
+                try await NativeLibrary.shared.move(.video, id: video.id, to: projectId)
+                try await reloadLibrary()
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    func deleteVideo(_ video: VideoAsset) {
+        guard activeJob == nil else { return }
+        confirmation = Confirmation(title: "Delete video?", message: "Delete this library copy? Imported originals are preserved.", destructive: true) {
+            Task {
+                guard self.libraryAvailable else { return }
+                self.changingLibrary = true
+                defer { self.changingLibrary = false }
+                do {
+                    try await NativeLibrary.shared.delete(.video, id: video.id)
+                    try await self.reloadLibrary()
+                } catch { self.errorMessage = error.localizedDescription }
+            }
+        }
     }
 }

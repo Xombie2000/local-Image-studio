@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import time
+import threading
 import traceback
 from pathlib import Path
 from typing import Any
@@ -268,6 +269,8 @@ def generate(command: dict[str, Any]) -> None:
 
 
 def upscale(command: dict[str, Any]) -> None:
+    # Release a retained FLUX model before loading SeedVR2.
+    unload()
     request_id = command["request_id"]
     params = command["params"]
     try:
@@ -361,6 +364,13 @@ def upscale(command: dict[str, Any]) -> None:
 
 
 def main() -> int:
+    parent = int(os.environ.get("LIS_BACKEND_PID", os.getppid()))
+    def watch_owner():
+        while True:
+            time.sleep(0.5)
+            if os.getppid() != parent:
+                os._exit(0)  # Parent vanished: immediately release Metal allocations.
+    threading.Thread(target=watch_owner, daemon=True).start()
     emit({"event": "ready", "status": "unloaded"})
     for line in sys.stdin:
         try:

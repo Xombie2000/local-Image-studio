@@ -20,7 +20,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var settingsWindow: NSWindow?
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        BackendController.shared.start()
         buildMainWindow()
         buildMainMenu()
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
@@ -41,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationWillTerminate(_ notification: Notification) {
         memoryPressureSource?.cancel()
         BackendController.shared.shutdownSynchronously()
+        LMStudioSession.shared.shutdown()
     }
 
     func windowWillClose(_ notification: Notification) {

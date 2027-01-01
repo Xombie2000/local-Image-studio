@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import datetime as dt
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -25,6 +27,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -40,6 +43,7 @@ RESOURCE_DIR = Path(__file__).resolve().parent
 if str(RESOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(RESOURCE_DIR))
 import backend as v1  # noqa: E402
+from video_backend import VideoLibrary, backup_before_migration
 
 
 APP_NAME = v1.APP_NAME
@@ -51,6 +55,11 @@ LORAS_DIR = v1.LORAS_DIR
 DATABASE_PATH = v1.DATABASE_PATH
 KREA_MODEL_ID = "krea2_turbo"
 KREA_REPO_ID = "krea/Krea-2-Turbo"
+JAPANESE_TRANSLATION_MODEL = "omlx::Qwen3.5-4B-MLX-4bit"
+JAPANESE_TRANSLATION_MODELS = {
+    "omlx": JAPANESE_TRANSLATION_MODEL,
+    "lms": "lms::qwen/qwen3.5-4b",
+}
 KREA_REQUIRED_FILES = (
     "turbo.safetensors",
     "tokenizer/tokenizer.json",
@@ -88,12 +97,22 @@ v1.model_is_installed = model_is_installed
 PROJECT_ARCHIVES_DIR = GENERATIONS_DIR / "Archives"
 WORKER_PATH = RESOURCE_DIR / "mflux_worker.py"
 MFLUX_PYTHON = Path(os.environ.get("LIS_MFLUX_PYTHON", Path.home() / ".local/share/uv/tools/mflux/bin/python"))
+LMS_CLI = Path(os.environ.get("LIS_LMS_CLI", Path.home() / ".lmstudio/bin/lms"))
+OMLX_CLI = Path(os.environ.get("LIS_OMLX_CLI", Path.home() / ".omlx/bin/omlx"))
+OMLX_SETTINGS_PATH = Path.home() / ".omlx/settings.json"
+PROMPT_HELPER_PROVIDERS = {
+    "lms": {"label": "LMS", "endpoint": "http://127.0.0.1:1234"},
+    "omlx": {"label": "oMLX", "endpoint": "http://127.0.0.1:8000"},
+    "ollama": {"label": "Ollama", "endpoint": "http://127.0.0.1:11434"},
+}
 RETENTION_SECONDS = float(os.environ.get("LIS_RETENTION_SECONDS", "300"))
 ARCHIVE_MANIFEST_NAME = ".lisarchive.json"
 ARCHIVE_IMAGE_CODEC = "Lossless WebP (method 6)"
 
 JOBS: dict[str, dict[str, Any]] = {}
-JOBS_LOCK = threading.Lock()
+JOBS_LOCK = threading.RLock()
+MUTATION_LOCK = threading.RLock()
+GPU_LEASE = None
 ACTIVE_JOB_ID: str | None = None
 SHUTTING_DOWN = threading.Event()
 SERVER: ThreadingHTTPServer | None = None
@@ -126,6 +145,7 @@ def add_column_if_missing(connection: sqlite3.Connection, table: str, definition
 
 
 def initialize_database() -> None:
+    backup_before_migration(DATABASE_PATH)
     v1.initialize_database()
     with database() as connection:
         connection.executescript(
@@ -182,6 +202,7 @@ def initialize_database() -> None:
             add_column_if_missing(connection, "generations", col)
         connection.execute("PRAGMA user_version = 3")
         active_projects = connection.execute("SELECT * FROM projects WHERE archived = 0").fetchall()
+    VIDEOS.initialize()
     for project in active_projects:
         write_project_manifest(project)
 
@@ -222,9 +243,15 @@ def public_project(row: sqlite3.Row) -> dict[str, Any]:
         "name": row["name"],
         "archived": bool(row["archived"]),
         "generation_count": count,
+        "video_count": video_count(row["id"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+
+
+def video_count(project_id):
+    with database() as connection:
+        return connection.execute("SELECT COUNT(*) FROM videos WHERE project_id=?", (project_id,)).fetchone()[0]
 
 
 def list_projects() -> list[dict[str, Any]]:
@@ -305,6 +332,7 @@ def rename_project(project_id: str, name: str) -> dict[str, Any]:
                     "UPDATE generations SET reference_image_path = ? WHERE reference_source_id = ?",
                     (str(new_path), generation["id"]),
                 )
+        VIDEOS.rename_paths(connection, project_id, old_package, new_package)
         connection.execute(
             "UPDATE projects SET name = ?, package_path = ?, updated_at = ? WHERE id = ?",
             (name, str(new_package), now, project_id),
@@ -487,6 +515,9 @@ def delete_project(project_id: str) -> None:
         assert row
     with database() as connection:
         generations = connection.execute("SELECT id FROM generations WHERE project_id = ?", (project_id,)).fetchall()
+    for video in VIDEOS.history():
+        if video["project_id"] == project_id:
+            VIDEOS.delete(video["id"])
     for generation in generations:
         delete_generation(generation["id"])
     package = Path(row["package_path"])
@@ -631,6 +662,52 @@ PROMPT_NUMBER_WORDS = (
     "seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion"
 ).split()
 
+JAPANESE_TEXT = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]")
+QUOTED_PROMPT_TEXT = r'「[^」]*」|『[^』]*』|“[^”]*”|"[^"\n]*"'
+# Preserve established names that the local 4B model misidentified in testing.
+JAPANESE_PROMPT_TERMS = {
+    "シマエナガ": "Hokkaido long-tailed tit (Shima-enaga), a small round white-faced bird with a long tail",
+    "ハチ公": "Hachiko, the Akita dog",
+    "柴犬": "Shiba Inu dog",
+    "新幹線": "Shinkansen bullet train",
+}
+PROTECTED_TRANSLATION_TEXT = re.compile(
+    QUOTED_PROMPT_TEXT + "|" + "|".join(map(re.escape, JAPANESE_PROMPT_TERMS))
+)
+JAPANESE_TRANSLATION_SYSTEM = """Translate Japanese or mixed Japanese-English image prompts into concise, natural English.
+Preserve the subject, visual style, colors, counts, exclusions, and all explicit instructions. Translate without creative additions.
+Use established English names for people, places, animals, plants, and cultural objects. If uncertain about a name, retain its romanized Japanese name instead of substituting another subject.
+Copy every [[LIS_TEXT_0]]-style placeholder exactly once in its intended position. A placeholder represents a specific named object or exact visible text.
+Output only the translated image prompt in English."""
+
+
+def needs_japanese_translation(prompt: str) -> bool:
+    # English prompts that contain Japanese signage or quoted lettering are
+    # already valid image instructions; the literal text is not a translation target.
+    return bool(JAPANESE_TEXT.search(re.sub(QUOTED_PROMPT_TEXT, "", prompt)))
+
+
+def protect_translation_text(prompt: str) -> tuple[str, dict[str, str]]:
+    protected: dict[str, str] = {}
+
+    def replace(match: re.Match[str]) -> str:
+        text = match.group(0)
+        index = len(protected)
+        placeholder = f"[[LIS_TEXT_{index}]]"
+        while placeholder in prompt or placeholder in protected:
+            index += 1
+            placeholder = f"[[LIS_TEXT_{index}]]"
+        protected[placeholder] = JAPANESE_PROMPT_TERMS.get(text, text)
+        return placeholder
+
+    return PROTECTED_TRANSLATION_TEXT.sub(replace, prompt), protected
+
+
+def preserves_translated_literals(original: str, enhanced: str) -> bool:
+    """Keep quoted text and known names intact during optional enhancement."""
+    _, protected = protect_translation_text(original)
+    return all(text in enhanced for text in protected.values())
+
 
 def authoritative_prompt_clauses(prompt: str) -> list[str]:
     """Return user clauses whose exact meaning must never be weakened or expanded."""
@@ -651,7 +728,11 @@ def prompt_preserves_authority(original: str, enhanced: str) -> bool:
     negative_pattern = r"\b(?:no|without|avoid|exclude|excluding)\b"
     original_negatives = sorted(re.findall(negative_pattern, original.casefold()))
     enhanced_negatives = sorted(re.findall(negative_pattern, enhanced.casefold()))
-    return original_numbers == enhanced_numbers and original_negatives == enhanced_negatives
+    # If the user supplied counts, preserve the complete set exactly. When the
+    # original has no count, ordinary descriptive anatomy (for example, a
+    # spider's eight legs) is not an authoritative constraint and may be added.
+    numbers_preserved = not original_numbers or original_numbers == enhanced_numbers
+    return numbers_preserved and original_negatives == enhanced_negatives
 
 
 class PromptHelperResult:
@@ -670,11 +751,130 @@ class PromptHelper:
         raise NotImplementedError
 
 
+def local_openai_request(url: str, data: bytes | None = None) -> urllib.request.Request:
+    request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    if url.startswith(PROMPT_HELPER_PROVIDERS["omlx"]["endpoint"] + "/"):
+        try:
+            settings = json.loads(OMLX_SETTINGS_PATH.read_text(encoding="utf-8"))
+            api_key = settings.get("auth", {}).get("api_key")
+            if isinstance(api_key, str) and api_key:
+                # Read from oMLX's existing local configuration. Never forward
+                # its credential if an HTTP response redirects the request.
+                request.add_unredirected_header("Authorization", f"Bearer {api_key}")
+        except (OSError, ValueError, AttributeError):
+            pass
+    return request
+
+
+class LMStudioRuntime:
+    """Start selected local providers; own only the LM Studio services started here."""
+
+    def __init__(self, cli_path: Path = LMS_CLI):
+        self.cli_path = cli_path
+        self.started_daemon = False
+        self.started_server = False
+        self.omlx_start_lock = threading.Lock()
+
+    @staticmethod
+    def openai_endpoint_available(endpoint: str) -> bool:
+        try:
+            request = local_openai_request(f"{endpoint}/v1/models")
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(request, timeout=0.6) as response:
+                return response.status == 200
+        except Exception:
+            return False
+
+    def endpoint_available(self) -> bool:
+        return self.openai_endpoint_available(PROMPT_HELPER_PROVIDERS["lms"]["endpoint"])
+
+    def provider_available(self, provider_id: str) -> bool:
+        if provider_id == "lms":
+            return self.endpoint_available()
+        provider = PROMPT_HELPER_PROVIDERS.get(provider_id)
+        return bool(provider) and self.openai_endpoint_available(provider["endpoint"])
+
+    def status(self, component: str) -> bool:
+        try:
+            result = subprocess.run(
+                [str(self.cli_path), component, "status", "--json"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            if result.returncode != 0:
+                return False
+            payload = json.loads(result.stdout or "{}")
+            if component == "daemon":
+                return payload.get("status") == "running"
+            return bool(payload.get("running"))
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            return False
+
+    def action(self, *arguments: str, timeout: float = 15) -> bool:
+        try:
+            result = subprocess.run(
+                [str(self.cli_path), *arguments],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=timeout, check=False,
+            )
+            return result.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def ensure_omlx_started(self) -> bool:
+        if not OMLX_CLI.is_file() or not os.access(OMLX_CLI, os.X_OK):
+            return False
+        try:
+            subprocess.run([str(OMLX_CLI), "start", "--timeout", "15"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=20, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return self.provider_available("omlx")
+
+    def ensure_started(self, preferred_provider: str | None = None) -> bool:
+        if preferred_provider == "off":
+            return False
+        if preferred_provider == "omlx":
+            # Serialize recovery so concurrent bootstrap and inference requests
+            # cannot launch the managed server twice.
+            with self.omlx_start_lock:
+                return self.provider_available("omlx") or self.ensure_omlx_started()
+        if preferred_provider in PROMPT_HELPER_PROVIDERS:
+            if self.provider_available(preferred_provider):
+                return True
+            # Ollama remains managed externally.
+            if preferred_provider != "lms":
+                return False
+        elif any(self.provider_available(provider_id) for provider_id in PROMPT_HELPER_PROVIDERS):
+            return True
+        if not self.cli_path.is_file() or not os.access(self.cli_path, os.X_OK):
+            return False
+
+        if not self.status("daemon"):
+            self.started_daemon = self.action("daemon", "up", "--json")
+        if not self.status("server"):
+            self.started_server = self.action(
+                "server", "start", "--port", "1234", "--bind", "127.0.0.1"
+            )
+
+        for _ in range(30):
+            if self.endpoint_available():
+                return True
+            if SHUTTING_DOWN.wait(0.1):
+                break
+        return False
+
+    def shutdown(self) -> None:
+        if self.started_server:
+            self.action("server", "stop", timeout=8)
+        if self.started_daemon:
+            self.action("daemon", "down", timeout=8)
+        self.started_server = False
+        self.started_daemon = False
+
+
 class LMStudioPromptHelper(PromptHelper):
-    providers = {
-        "lms": {"label": "LMS", "endpoint": "http://127.0.0.1:1234"},
-        "omlx": {"label": "oMLX", "endpoint": "http://127.0.0.1:8000"},
-    }
+    providers = PROMPT_HELPER_PROVIDERS
     model_separator = "::"
     # Retained for compatibility with tests and callers that used the original
     # single-provider helper directly.
@@ -682,9 +882,26 @@ class LMStudioPromptHelper(PromptHelper):
 
     @staticmethod
     def request(url: str, data: bytes | None = None, timeout: float = 1.0):
-        request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+        request = local_openai_request(url, data=data)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         return opener.open(request, timeout=timeout)
+
+    def completion(self, provider_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        url = f"{self.providers[provider_id]['endpoint']}/v1/chat/completions"
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        try:
+            with self.request(url, data, timeout=45) as response:
+                return json.load(response)
+        except (ConnectionError, urllib.error.URLError) as error:
+            cause = error.reason if isinstance(error, urllib.error.URLError) else error
+            # The process can exit between model discovery and completion. A
+            # confirmed transport failure is safe to retry once after recovery.
+            if provider_id != "omlx" or not isinstance(cause, ConnectionError):
+                raise
+            if not PROMPT_HELPER_RUNTIME.ensure_started("omlx"):
+                raise
+            with self.request(url, data, timeout=45) as response:
+                return json.load(response)
 
     @classmethod
     def available_models(cls) -> list[str]:
@@ -739,7 +956,34 @@ class LMStudioPromptHelper(PromptHelper):
         return True
 
     @staticmethod
-    def choose_model(models: list[str]) -> str | None:
+    def choose_model(models: list[str], explicit_request: str | None = None) -> str | None:
+        """Select a helper model.
+
+        When *explicit_request* is supplied (a specific canonical ID the user
+        chose), return None if it is not available — never silently substitute.
+        When no explicit request is given (first launch / no persisted
+        preference), apply the normal heuristic so a default helper exists.
+        """
+        if explicit_request is not None:
+            # The user explicitly chose this model.  Return it only if it
+            # is actually available; otherwise return None so the caller
+            # knows the selection is unavailable.
+            if explicit_request in models:
+                return explicit_request
+            # Legacy releases stored LM Studio's bare model name. A canonical
+            # provider selection must not migrate to a different provider.
+            requested_bare = LMStudioPromptHelper.bare_model(explicit_request)
+            requested_provider, _ = LMStudioPromptHelper.split_model(explicit_request)
+            for candidate in models:
+                candidate_is_legacy = LMStudioPromptHelper.model_separator not in candidate
+                request_is_legacy = LMStudioPromptHelper.model_separator not in explicit_request
+                if LMStudioPromptHelper.bare_model(candidate) == requested_bare and (
+                    request_is_legacy or (candidate_is_legacy and requested_provider == "lms")
+                ):
+                    return candidate
+            # Explicit request not found — do NOT substitute.
+            return None
+        # No explicit user selection: apply the normal heuristic.
         preferred = [model for model in models if re.search(r"qwen.*3[-_]?4b.*2507", LMStudioPromptHelper.bare_model(model), re.I)]
         if preferred:
             return preferred[0]
@@ -747,23 +991,74 @@ class LMStudioPromptHelper(PromptHelper):
         if small:
             return small[0]
         fallback = [model for model in models if re.search(r"qwen.?3\.6.*35b|qwen.*35b", LMStudioPromptHelper.bare_model(model), re.I)]
-        return fallback[0] if fallback else None
+        if fallback:
+            return fallback[0]
+        return models[0] if models else None
+
+    def translate_japanese(self, prompt: str, model_id: str | None = None) -> PromptHelperResult:
+        """Translate Krea's input faithfully, independent of creative enhancement."""
+        provider_id = "lms" if model_id and model_id != "off" and self.split_model(model_id)[0] == "lms" else "omlx"
+        translation_model = JAPANESE_TRANSLATION_MODELS[provider_id]
+        models = self.available_models()
+        selection = self.choose_model(models, explicit_request=translation_model)
+        if not selection and PROMPT_HELPER_RUNTIME.ensure_started(provider_id):
+            selection = self.choose_model(self.available_models(), explicit_request=translation_model)
+        if not selection:
+            provider_name = "LM Studio" if provider_id == "lms" else "oMLX"
+            raise RuntimeError(f"Japanese translation requires Qwen3.5 4B in {provider_name}. Start {provider_name} and retry.")
+        provider_id, model = self.split_model(selection)
+        protected_prompt, protected = protect_translation_text(prompt)
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": JAPANESE_TRANSLATION_SYSTEM},
+                {"role": "user", "content": protected_prompt},
+            ],
+            "temperature": 0,
+            "max_tokens": max(512, len(prompt) * 2),
+            "reasoning_effort": "none",
+            "stream": False,
+        }
+        started = time.perf_counter()
+        try:
+            result = self.completion(provider_id, payload)
+            choice = result["choices"][0]
+            content = choice["message"].get("content")
+            if not isinstance(content, str) or not content.strip() or choice.get("finish_reason") == "length":
+                raise ValueError("Empty, invalid, or truncated translation")
+            translated = content.strip()
+            for placeholder, text in protected.items():
+                if translated.count(placeholder) != 1:
+                    raise ValueError("Translation changed protected text")
+                translated = translated.replace(placeholder, text)
+            if needs_japanese_translation(translated) or not re.search(r"[A-Za-z]", translated):
+                raise ValueError("Translation did not return an English prompt")
+            elapsed = max(time.perf_counter() - started, 0.001)
+            tokens = (result.get("usage") or {}).get("completion_tokens")
+            return PromptHelperResult(translated, model=selection, token_count=tokens, total_time=elapsed,
+                                      tokens_per_second=float(tokens) / elapsed if tokens else None)
+        except Exception as error:
+            print(f"Japanese translation failed: {type(error).__name__}: {error}", file=sys.stderr)
+            raise RuntimeError("Japanese translation failed. Your original prompt was kept; please retry.") from error
 
     def improve(self, prompt: str, strength: str, model_id: str | None = None) -> PromptHelperResult:
         if model_id == "off":
             return PromptHelperResult(prompt)
         models = self.available_models()
-        selection = None
-        if model_id is not None:
-            selection = model_id if model_id in models else next(
-                (candidate for candidate in models if self.bare_model(candidate) == model_id), None
-            )
+        selection: str | None = None
+        if model_id is not None and model_id != "":
+            # Explicit user selection — use choose_model with explicit_request
+            # so it returns None (not substituted) when the model is unavailable.
+            selection = self.choose_model(models, explicit_request=model_id)
         else:
+            # No explicit user selection — apply the normal heuristic.
             selection = self.choose_model(models)
+        if (not selection and model_id and self.split_model(model_id)[0] == "omlx"
+                and PROMPT_HELPER_RUNTIME.ensure_started("omlx")):
+            selection = self.choose_model(self.available_models(), explicit_request=model_id)
         if not selection:
             return PromptHelperResult(prompt, notice="Prompt improvement unavailable — original prompt used")
         provider_id, model = self.split_model(selection)
-        endpoint = self.providers[provider_id]["endpoint"]
         instruction = {
             "light": "Lightly refine the prompt while staying very close to the original concept. If the user explicitly names a recognizable artist, art movement, or established visual style, preserve that reference verbatim. Correct obvious spelling or formatting only. Add at most one or two broad supporting visual cues if genuinely useful. Do NOT decompose the named style into detailed anatomy, environment, lighting, palette, or camera instructions. Keep sparse prompts concise, typically around 15-35 words.",
             "normal": "Expand the prompt into a focused, generation-ready description while preserving the original concept. If the user explicitly names a recognizable artist, art movement, or established visual style, preserve that reference explicitly. Add only a few high-value supporting characteristics. Avoid exhaustive style explanation or full environment staging unless the user asked for it. Leave substantial interpretive freedom to the image model. For sparse prompts, usually aim for about 30-60 words.",
@@ -782,6 +1077,10 @@ class LMStudioPromptHelper(PromptHelper):
             "max_tokens": 350,
             "stream": False,
         }
+        if provider_id in {"lms", "omlx"} and re.search(r"qwen3\.5", model, re.I):
+            # Both providers support disabling Qwen3.5 reasoning per request.
+            # Reserve the short completion budget for the rewritten prompt.
+            payload["reasoning_effort"] = "none"
         if re.search(r"qwen.?3\.6.*35b|qwen.*35b", model, re.I):
             # This LM Studio MLX model ignores request-level thinking controls.
             # 768 tokens still ended inside reasoning; allow room for the answer.
@@ -789,12 +1088,7 @@ class LMStudioPromptHelper(PromptHelper):
             payload["max_tokens"] = 2048
         started = time.perf_counter()
         try:
-            with self.request(
-                f"{endpoint}/v1/chat/completions",
-                json.dumps(payload).encode("utf-8"),
-                timeout=45,
-            ) as response:
-                result = json.load(response)
+            result = self.completion(provider_id, payload)
             total = max(time.perf_counter() - started, 0.001)
             choice = result["choices"][0]
             content = choice["message"].get("content")
@@ -809,11 +1103,13 @@ class LMStudioPromptHelper(PromptHelper):
             tokens = usage.get("completion_tokens")
             tokens_per_second = (float(tokens) / total) if tokens else None
             return PromptHelperResult(improved, model=selection, tokens_per_second=tokens_per_second, token_count=tokens, total_time=total)
-        except Exception:
+        except Exception as error:
+            print(f"Prompt helper request failed: {type(error).__name__}: {error}", file=sys.stderr)
             return PromptHelperResult(prompt, notice="Prompt improvement unavailable — original prompt used")
 
 
 PROMPT_HELPER = LMStudioPromptHelper()
+PROMPT_HELPER_RUNTIME = LMStudioRuntime()
 
 
 def enhance_prompt(payload: dict[str, Any]) -> dict[str, Any]:
@@ -823,12 +1119,23 @@ def enhance_prompt(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Enter a prompt before enhancing.")
     if len(prompt) > 10_000:
         raise ValueError("The prompt is too long (10,000 character maximum).")
-    model_id = str(payload.get("model_id") or "off")
+    # Distinguish no persisted preference (use the discovered default) from an
+    # explicit "off" selection. This also keeps direct API callers functional
+    # before the Swift client has stored its first model preference.
+    raw_model_id = payload.get("model_id")
+    model_id = str(raw_model_id) if raw_model_id else None
     strength = str(payload.get("strength", "normal"))
     if strength not in {"light", "normal", "strong"}:
         strength = "normal"
     try:
-        result = PROMPT_HELPER.improve(prompt, strength, model_id=model_id)
+        if payload.get("image_model_id") == KREA_MODEL_ID and model_id != "off" and needs_japanese_translation(prompt):
+            translated = PROMPT_HELPER.translate_japanese(prompt, model_id=model_id)
+            result = PROMPT_HELPER.improve(translated.prompt, strength, model_id=model_id)
+            if (not result.model or result.notice or not isinstance(result.prompt, str)
+                    or not preserves_translated_literals(prompt, result.prompt)):
+                result = translated
+        else:
+            result = PROMPT_HELPER.improve(prompt, strength, model_id=model_id)
     except Exception as error:
         print(f"Prompt enhancement failed: {type(error).__name__}", file=sys.stderr)
         result = PromptHelperResult(prompt, notice="Prompt enhancement unavailable. Your prompt was kept; you can retry or Generate.")
@@ -897,6 +1204,7 @@ class PersistentWorker:
             raise RuntimeError("The existing MFLUX Python runtime could not be found.")
         environment = v1.offline_environment()
         environment["PYTHONUNBUFFERED"] = "1"
+        environment["LIS_BACKEND_PID"] = str(os.getpid())
         self.process = subprocess.Popen(
             [str(MFLUX_PYTHON), str(WORKER_PATH)],
             stdin=subprocess.PIPE,
@@ -936,6 +1244,8 @@ class PersistentWorker:
                 try:
                     event = self.events.get(timeout=0.25)
                 except queue.Empty:
+                    if not self.process or self.process.poll() is not None:
+                        raise RuntimeError("The image worker stopped unexpectedly.")
                     if self.process:
                         rss = v1.process_rss_bytes(self.process.pid)
                         if rss is not None:
@@ -978,16 +1288,102 @@ class PersistentWorker:
                 assert process.stdin
                 process.stdin.write(json.dumps({"action": "shutdown", "request_id": request_id}) + "\n")
                 process.stdin.flush()
-                process.wait(timeout=10)
+                process.wait(timeout=2)
             if process.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=3)
+        for stream in (process.stdin, process.stdout):
+            if stream:
+                with contextlib.suppress(Exception):
+                    stream.close()
         self.process = None
         with self.status_lock:
             self.status, self.model_id, self.active_memory_bytes = "unloaded", None, None
 
 
 WORKER = PersistentWorker()
+VIDEOS = VideoLibrary(sys.modules[__name__])
+
+
+def acquire_gpu():
+    global GPU_LEASE
+    if GPU_LEASE or os.environ.get("LIS_TEST_MODE") == "1":
+        return
+    lease_path = Path.home() / "Library/Caches/Local Image Studio/gpu.lock"
+    lease_path.parent.mkdir(parents=True, exist_ok=True)
+    lease = lease_path.open("a+")
+    try:
+        fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Older installed apps and standalone LTX launchers do not use our lock.
+        # Refuse overlap with a currently running inference worker; never kill it.
+        processes = subprocess.check_output(["/bin/ps", "-axo", "pid=,command="], text=True)
+        own = WORKER.process.pid if WORKER.process else None
+        for line in processes.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) != 2 or int(parts[0]) == own:
+                continue
+            command = parts[1]
+            if ("mflux_worker.py" in command or "ltx_pipelines_mlx.cli generate" in command
+                    or "/ltx-2-mlx generate" in command) and not command.startswith(("/bin/zsh", "/bin/bash")):
+                raise RuntimeError("Another image or LTX worker is running. Finish it and unload its model before starting here.")
+    except Exception as error:
+        lease.close()
+        if isinstance(error, BlockingIOError):
+            raise RuntimeError("Another Local Image Studio instance owns the GPU. Unload its model or quit it first.") from None
+        raise
+    GPU_LEASE = lease
+
+
+def release_gpu_if_idle():
+    global GPU_LEASE
+    with JOBS_LOCK:
+        if ACTIVE_JOB_ID or (WORKER.process and WORKER.process.poll() is None):
+            return
+        if GPU_LEASE:
+            GPU_LEASE.close()
+            GPU_LEASE = None
+
+
+def reserve_job(kind):
+    global ACTIVE_JOB_ID
+    with JOBS_LOCK:
+        if SHUTTING_DOWN.is_set():
+            raise RuntimeError("The backend is shutting down.")
+        if ACTIVE_JOB_ID:
+            raise RuntimeError("A generation or upscale is already running.")
+        acquire_gpu()
+        identity = str(uuid.uuid4())
+        job = {"id": identity, "kind": kind, "state": "queued", "phase": "queued",
+               "message": "Preparing…", "created_at": iso_now(), "model_status": WORKER.public_status()}
+        JOBS[identity] = job
+        ACTIVE_JOB_ID = identity
+        return job.copy()
+
+
+def release_job(identity):
+    global ACTIVE_JOB_ID
+    with JOBS_LOCK:
+        if ACTIVE_JOB_ID == identity:
+            ACTIVE_JOB_ID = None
+    release_gpu_if_idle()
+
+
+def unload_idle_worker():
+    # Serialize against new jobs, including the asynchronous retention timer.
+    with MUTATION_LOCK:
+        if active_job():
+            return False
+        with WORKER.command_lock:
+            WORKER.shutdown()
+        release_gpu_if_idle()
+        return True
+
 
 
 def cancel_idle_timer() -> None:
@@ -1101,7 +1497,8 @@ def start_upscale(payload: dict[str, Any]) -> dict[str, Any]:
 
     # Create output paths
     output_directory = generation_output_directory(project_id)
-    job_id = str(uuid.uuid4())
+    job_id = reserve_job("image_upscale")["id"]
+    cancel_idle_timer()
     output_path = output_directory / f"{dt.datetime.now():%Y-%m-%d_%H%M%S}_upscale_{job_id[:8]}.png"
     thumbnail_path = THUMBNAILS_DIR / f"{job_id}.jpg"
 
@@ -1167,6 +1564,8 @@ def _run_upscale(job_id: str) -> None:
                 try:
                     event = WORKER.events.get(timeout=0.25)
                 except queue.Empty:
+                    if not WORKER.process or WORKER.process.poll() is not None:
+                        raise RuntimeError("The image worker stopped unexpectedly.")
                     if WORKER.process and WORKER.process.poll() is None:
                         rss = v1.process_rss_bytes(WORKER.process.pid)
                         if rss is not None:
@@ -1269,7 +1668,6 @@ def _run_upscale(job_id: str) -> None:
                     "model_status": WORKER.public_status(),
                 }
             )
-        schedule_retention("automatic")
     except Exception as error:
         with contextlib.suppress(OSError):
             Path(job.get("output_path", "")).unlink(missing_ok=True)
@@ -1277,19 +1675,18 @@ def _run_upscale(job_id: str) -> None:
             Path(job.get("thumbnail_path", "")).unlink(missing_ok=True)
         with JOBS_LOCK:
             JOBS[job_id].update({"state": "error", "phase": "error", "message": str(error)})
-        schedule_retention("automatic")
     finally:
-        with JOBS_LOCK:
-            ACTIVE_JOB_ID = None
+        release_job(job_id)
+        schedule_retention("automatic")
 
 
 def schedule_retention(mode: str) -> None:
     global IDLE_TIMER
     cancel_idle_timer()
     if mode == "immediate":
-        threading.Thread(target=WORKER.unload, daemon=True).start()
+        threading.Thread(target=unload_idle_worker, daemon=True).start()
     elif mode == "automatic":
-        IDLE_TIMER = threading.Timer(RETENTION_SECONDS, WORKER.unload)
+        IDLE_TIMER = threading.Timer(RETENTION_SECONDS, unload_idle_worker)
         IDLE_TIMER.daemon = True
         IDLE_TIMER.start()
 
@@ -1310,6 +1707,22 @@ def validate_v2_payload(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw_prompt, str) or len(raw_prompt) > 10_000:
             raise ValueError("The prompt must be text of at most 10,000 characters.")
         config["prompt"] = raw_prompt
+        # Explicit enhancement still sends the visible editor text. Keep its Japanese
+        # source separately so the resulting history can show both versions.
+        source = payload.get("pre_enhancement_prompt")
+        if (config["model_id"] == KREA_MODEL_ID and isinstance(source, str)
+                and 0 < len(source) <= 10_000 and needs_japanese_translation(source)):
+            config["original_prompt"] = source
+            metrics = payload.get("native_translation_metrics")
+            if isinstance(metrics, dict) and metrics.get("model") == JAPANESE_TRANSLATION_MODEL:
+                if needs_japanese_translation(raw_prompt) or not preserves_translated_literals(source, raw_prompt):
+                    raise ValueError("Native translation did not preserve the source prompt.")
+                numeric_metrics = {}
+                for key in ("tokens_per_second", "token_count", "total_time"):
+                    value = metrics.get(key)
+                    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                        numeric_metrics[key] = value
+                config["native_translation_metrics"] = {"model": JAPANESE_TRANSLATION_MODEL, **numeric_metrics}
     variant_count = v1.validate_integer(payload.get("variant_count", 1), "Variant count", 1, 4)
     if variant_count not in (1, 2, 4):
         raise ValueError("Variant count must be 1, 2, or 4.")
@@ -1413,18 +1826,37 @@ def run_generation(job_id: str, config: dict[str, Any]) -> None:
     created_paths: list[Path] = []
     created_thumbnails: list[Path] = []
     try:
-        original_prompt = config["prompt"]
+        original_prompt = config.get("original_prompt", config["prompt"])
         with JOBS_LOCK:
-            JOBS[job_id].update({"state": "running", "phase": "prompt", "message": "Improving prompt…" if config["prompt_improvement"] else "Preparing generation…"})
+            JOBS[job_id].update({"state": "running", "phase": "prompt", "message": "Preparing generation…",
+                                 "original_prompt": original_prompt})
         if config["improved_prompt_override"]:
             helper = PromptHelperResult(config["improved_prompt_override"], model="Edited by user")
-        elif config["prompt_improvement"]:
-            if config.get("prompt_helper_model") is not None:
-                helper = PROMPT_HELPER.improve(original_prompt, config["prompt_improvement_strength"], model_id=config["prompt_helper_model"])
-            else:
-                helper = PROMPT_HELPER.improve(original_prompt, config["prompt_improvement_strength"])
         else:
-            helper = PromptHelperResult(original_prompt)
+            helper = PromptHelperResult(config["prompt"])
+        metrics = config.get("native_translation_metrics")
+        if metrics:
+            helper = PromptHelperResult(helper.prompt, model=JAPANESE_TRANSLATION_MODEL,
+                                        tokens_per_second=metrics.get("tokens_per_second"),
+                                        token_count=metrics.get("token_count"), total_time=metrics.get("total_time"))
+        if config["model_id"] == KREA_MODEL_ID and needs_japanese_translation(helper.prompt):
+            with JOBS_LOCK:
+                JOBS[job_id].update({"message": "Translating Japanese prompt…"})
+            helper = PROMPT_HELPER.translate_japanese(helper.prompt, model_id=config.get("prompt_helper_model"))
+        if config["prompt_improvement"] and not config["improved_prompt_override"]:
+            with JOBS_LOCK:
+                JOBS[job_id].update({"message": "Improving prompt…"})
+            if config.get("prompt_helper_model") is not None:
+                enhanced = PROMPT_HELPER.improve(helper.prompt, config["prompt_improvement_strength"], model_id=config["prompt_helper_model"])
+            else:
+                enhanced = PROMPT_HELPER.improve(helper.prompt, config["prompt_improvement_strength"])
+            if helper.model in JAPANESE_TRANSLATION_MODELS.values() and (enhanced.notice or not isinstance(enhanced.prompt, str)
+                    or not preserves_translated_literals(original_prompt, enhanced.prompt)):
+                helper.notice = "Prompt improvement unavailable — translated prompt used"
+            elif enhanced.model is not None or helper.model is None:
+                helper = enhanced
+            else:
+                helper.notice = enhanced.notice
         improved_prompt = helper.prompt
         with JOBS_LOCK:
             JOBS[job_id].update(
@@ -1541,39 +1973,26 @@ def run_generation(job_id: str, config: dict[str, Any]) -> None:
         # v2 retains user-supplied references so forks can reuse the same local
         # file without another copy. Failed jobs still clean up their upload.
         delete_reference = False
-        if config["model_id"] != KREA_MODEL_ID or config["model_retention"] == "keep":
-            schedule_retention(config["model_retention"])
     except Exception as error:
         for path in created_paths + created_thumbnails:
             with contextlib.suppress(OSError):
                 path.unlink()
         with JOBS_LOCK:
             JOBS[job_id].update({"state": "error", "phase": "error", "message": str(error)})
-        schedule_retention(config.get("model_retention", "automatic"))
     finally:
         if delete_reference and reference_path:
             with contextlib.suppress(OSError):
                 reference_path.unlink()
-        with JOBS_LOCK:
-            ACTIVE_JOB_ID = None
+        release_job(job_id)
+        if config["model_id"] != KREA_MODEL_ID or config["model_retention"] == "keep":
+            schedule_retention(config.get("model_retention", "automatic"))
 
 
 def start_generation(payload: dict[str, Any]) -> dict[str, Any]:
     global ACTIVE_JOB_ID
     config = validate_v2_payload(payload)
-    with JOBS_LOCK:
-        if ACTIVE_JOB_ID and JOBS.get(ACTIVE_JOB_ID, {}).get("state") in {"queued", "running"}:
-            raise RuntimeError("A generation is already running.")
-        job_id = str(uuid.uuid4())
-        JOBS[job_id] = {
-            "id": job_id,
-            "state": "queued",
-            "phase": "queued",
-            "message": "Preparing…",
-            "created_at": iso_now(),
-            "model_status": WORKER.public_status(),
-        }
-        ACTIVE_JOB_ID = job_id
+    job_id = reserve_job("image")["id"]
+    cancel_idle_timer()
     threading.Thread(target=run_generation, args=(job_id, config), daemon=True).start()
     return JOBS[job_id].copy()
 
@@ -1610,6 +2029,41 @@ def delete_generation(generation_id: str) -> bool:
 def active_job() -> dict[str, Any] | None:
     with JOBS_LOCK:
         return JOBS.get(ACTIVE_JOB_ID, {}).copy() if ACTIVE_JOB_ID else None
+
+
+def install_seedvr2():
+    global _SEEDVR2_INSTALLING, _SEEDVR2_INSTALL_ERROR
+    with _SEEDVR2_INSTALL_LOCK:
+        if seedvr2_is_installed():
+            return {"ok": True, "message": "SeedVR2 7B is already installed."}
+        if _SEEDVR2_INSTALLING:
+            raise RuntimeError("Installation already in progress.")
+        _SEEDVR2_INSTALLING = True
+        _SEEDVR2_INSTALL_ERROR = None
+    threading.Thread(target=_install_seedvr2_background, daemon=True).start()
+    return {"ok": True, "message": "SeedVR2 7B installation started in background."}
+
+
+def bootstrap(native_library: bool, native_prompt_helper: bool) -> dict[str, Any]:
+    helper_models = [] if native_prompt_helper else LMStudioPromptHelper.available_models()
+    helper_model = LMStudioPromptHelper.choose_model(helper_models)
+    return {
+        "models": [dict(model, purpose="upscale" if model["id"] == SEEDVR2_MODEL_ID else "generation") for model in v1.public_models()],
+        "generations": [] if native_library else history(),
+        "videos": [] if native_library else VIDEOS.history(),
+        "video_capabilities": VIDEOS.capabilities(),
+        "projects": [] if native_library else list_projects(),
+        "loras": v1.scan_loras(),
+        "active_job": active_job(),
+        "model_status": WORKER.public_status(),
+        "prompt_helper": {
+            "available": helper_model is not None,
+            "models": helper_models,
+            "model": helper_model,
+            "notice": None if helper_model else "Prompt improvement unavailable — original prompt used",
+        },
+        "storage": {"format": "Lossless PNG", "archive": f"{ARCHIVE_IMAGE_CODEC} inside ZIP; metadata uses Deflate level 9"},
+    }
 
 
 class V2Handler(BaseHTTPRequestHandler):
@@ -1670,25 +2124,12 @@ class V2Handler(BaseHTTPRequestHandler):
         if not self.require_auth():
             return
         if path == "/api/bootstrap":
-            helper_models = LMStudioPromptHelper.available_models()
-            helper_model = LMStudioPromptHelper.choose_model(helper_models)
-            self.send_json(
-                {
-                    "models": [dict(model, purpose="upscale" if model["id"] == SEEDVR2_MODEL_ID else "generation") for model in v1.public_models()],
-                    "generations": history(),
-                    "projects": list_projects(),
-                    "loras": v1.scan_loras(),
-                    "active_job": active_job(),
-                    "model_status": WORKER.public_status(),
-                    "prompt_helper": {
-                        "available": helper_model is not None,
-                        "models": helper_models,
-                        "model": helper_model,
-                        "notice": None if helper_model else "Prompt improvement unavailable — original prompt used",
-                    },
-                    "storage": {"format": "Lossless PNG", "archive": f"{ARCHIVE_IMAGE_CODEC} inside ZIP; metadata uses Deflate level 9"},
-                }
-            )
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if query.get("ensure_omlx") == ["1"] and os.environ.get("LIS_TEST_MODE") != "1":
+                PROMPT_HELPER_RUNTIME.ensure_started("omlx")
+            native_library = query.get("native_library") == ["1"]
+            native_prompt_helper = query.get("native_prompt_helper") == ["1"]
+            self.send_json(bootstrap(native_library, native_prompt_helper))
             return
         if path == "/api/status":
             self.send_json({"active_job": active_job(), "model_status": WORKER.public_status()})
@@ -1706,26 +2147,41 @@ class V2Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "Not found."}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        with MUTATION_LOCK:
+            self._post()
+
+    def _post(self) -> None:
         if not self.require_auth():
             return
         path = self.path.split("?", 1)[0]
         try:
             payload = self.read_json()
+            if active_job() and (path.startswith("/api/projects") or path.startswith("/api/generations") or path in ("/api/videos/import", "/api/videos/move")):
+                raise RuntimeError("Wait for the current job before changing the library.")
+            if path == "/api/videos/generate":
+                self.send_json(VIDEOS.start(payload), HTTPStatus.ACCEPTED)
+                return
+            if path == "/api/videos/upscale":
+                self.send_json(VIDEOS.start(payload, upscale=True), HTTPStatus.ACCEPTED)
+                return
+            if path == "/api/videos/import":
+                self.send_json(VIDEOS.import_video(payload), HTTPStatus.CREATED)
+                return
+            if path == "/api/videos/move":
+                self.send_json(VIDEOS.move(payload.get("video_id"), payload.get("project_id") or None))
+                return
+            match = re.fullmatch(r"/api/jobs/([0-9a-f-]+)/cancel", path)
+            if match:
+                self.send_json(VIDEOS.cancel(match.group(1)))
+                return
             if path == "/api/prompt/enhance":
                 self.send_json(enhance_prompt(payload))
                 return
             if path == "/api/models/seedvr2_7b/install":
-                with _SEEDVR2_INSTALL_LOCK:
-                    if seedvr2_is_installed():
-                        self.send_json({"ok": True, "message": "SeedVR2 7B is already installed."})
-                        return
-                    if _SEEDVR2_INSTALLING:
-                        self.send_json({"error": "Installation already in progress."}, HTTPStatus.CONFLICT)
-                        return
-                    _SEEDVR2_INSTALLING = True
-                    _SEEDVR2_INSTALL_ERROR = None
-                threading.Thread(target=_install_seedvr2_background, daemon=True).start()
-                self.send_json({"ok": True, "message": "SeedVR2 7B installation started in background."})
+                try:
+                    self.send_json(install_seedvr2())
+                except RuntimeError as error:
+                    self.send_json({"error": str(error)}, HTTPStatus.CONFLICT)
                 return
             if path == "/api/generate":
                 self.send_json(start_generation(payload), HTTPStatus.ACCEPTED)
@@ -1734,11 +2190,12 @@ class V2Handler(BaseHTTPRequestHandler):
                 if active_job():
                     raise RuntimeError("The model cannot unload during a generation.")
                 cancel_idle_timer()
-                self.send_json({"ok": WORKER.unload(), "model_status": WORKER.public_status()})
+                self.send_json({"ok": unload_idle_worker(), "model_status": WORKER.public_status()})
                 return
             if path == "/api/shutdown":
                 SHUTTING_DOWN.set()
                 cancel_idle_timer()
+                VIDEOS.shutdown()
                 WORKER.shutdown()
                 self.send_json({"ok": True})
                 if SERVER:
@@ -1794,16 +2251,28 @@ class V2Handler(BaseHTTPRequestHandler):
                 self.send_json(start_upscale(payload), HTTPStatus.ACCEPTED)
                 return
             self.send_json({"error": "Not found."}, HTTPStatus.NOT_FOUND)
-        except ValueError as error:
+        except (ValueError, TypeError, OSError) as error:
             self.send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
         except RuntimeError as error:
             self.send_json({"error": str(error)}, HTTPStatus.CONFLICT)
 
     def do_DELETE(self) -> None:
+        with MUTATION_LOCK:
+            self._delete()
+
+    def _delete(self) -> None:
         if not self.require_auth():
             return
         path = self.path.split("?", 1)[0]
         try:
+            if active_job():
+                self.send_json({"error": "Wait for the current job before deleting assets."}, HTTPStatus.CONFLICT)
+                return
+            match = re.fullmatch(r"/api/videos/([0-9a-f-]+)", path)
+            if match:
+                VIDEOS.delete(match.group(1))
+                self.send_json({"ok": True})
+                return
             match = re.fullmatch(r"/api/generations/([0-9a-f-]+)", path)
             if match:
                 if delete_generation(match.group(1)):
@@ -1835,6 +2304,7 @@ def request_shutdown() -> None:
         return
     SHUTTING_DOWN.set()
     cancel_idle_timer()
+    VIDEOS.shutdown()
     WORKER.shutdown()
     if SERVER:
         threading.Thread(target=SERVER.shutdown, daemon=True).start()
@@ -1858,9 +2328,17 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--token", default=None)
     parser.add_argument("--parent-pid", type=int, default=None)
+    parser.add_argument("--prompt-helper-model", default="")
     arguments = parser.parse_args()
     ensure_directories()
     initialize_database()
+    preferred_provider = arguments.prompt_helper_model.split("::", 1)[0]
+    if "::" not in arguments.prompt_helper_model:
+        preferred_provider = "lms" if arguments.prompt_helper_model else None
+    if arguments.prompt_helper_model == "off":
+        preferred_provider = "off"
+    if os.environ.get("LIS_TEST_MODE") != "1":
+        PROMPT_HELPER_RUNTIME.ensure_started(preferred_provider)
     token = arguments.token or secrets.token_urlsafe(32)
     signal.signal(signal.SIGTERM, signal_shutdown)
     signal.signal(signal.SIGINT, signal_shutdown)
@@ -1873,7 +2351,10 @@ def main() -> int:
     finally:
         SHUTTING_DOWN.set()
         cancel_idle_timer()
+        VIDEOS.shutdown()
         WORKER.shutdown()
+        release_gpu_if_idle()
+        PROMPT_HELPER_RUNTIME.shutdown()
         SERVER.server_close()
     return 0
 

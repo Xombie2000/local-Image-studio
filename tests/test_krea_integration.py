@@ -223,6 +223,87 @@ class KreaPersistenceTests(unittest.TestCase):
             time.sleep(0.01)
         raise AssertionError("job timed out")
 
+    def test_japanese_is_translated_before_worker_even_with_enhance_off(self):
+        original = "シマエナガ"
+        translated = "Hokkaido long-tailed tit, a small round white bird"
+
+        def generate(params, callback):
+            self.assertEqual(params["prompt"], translated)
+            backend.v1.fake_test_image(Path(params["outputs"][0]))
+            return [{"seed": params["seeds"][0], "generation_time": 1}], None
+
+        result = backend.PromptHelperResult(translated, model=backend.JAPANESE_TRANSLATION_MODEL)
+        with mock.patch.dict(os.environ, {"LIS_TEST_MODE": "0"}), \
+             mock.patch.object(backend, "acquire_gpu"), \
+             mock.patch.object(backend.PROMPT_HELPER, "translate_japanese", return_value=result) as translate, \
+             mock.patch.object(backend.PROMPT_HELPER, "improve") as improve, \
+             mock.patch.object(backend.WORKER, "generate", side_effect=generate):
+            job = self.wait_for(backend.start_generation({
+                "prompt": original, "prompt_is_final": True, "prompt_helper_model": "off",
+                "model_id": backend.KREA_MODEL_ID, "width": 768, "height": 768,
+            })["id"])
+        self.assertEqual(job["state"], "complete", job.get("message"))
+        translate.assert_called_once_with(original, model_id="off")
+        improve.assert_not_called()
+        saved = job["generation"]
+        self.assertEqual(saved["original_prompt"], original)
+        self.assertEqual(saved["improved_prompt"], translated)
+        self.assertEqual(backend.generation_row(saved["id"])["prompt"], translated)
+
+    def test_english_and_quoted_japanese_prompts_bypass_translation(self):
+        prompt = 'A blue bird next to a sign reading "東京駅"'
+        with mock.patch.object(backend.PROMPT_HELPER, "translate_japanese") as translate:
+            job = self.wait_for(backend.start_generation({
+                "prompt": prompt, "prompt_is_final": True, "prompt_helper_model": "off",
+                "model_id": backend.KREA_MODEL_ID, "width": 768, "height": 768,
+            })["id"])
+        self.assertEqual(job["state"], "complete", job.get("message"))
+        translate.assert_not_called()
+        self.assertEqual(job["generation"]["improved_prompt"], prompt)
+
+    def test_manual_translation_review_preserves_japanese_source_and_visible_prompt(self):
+        original = "シマエナガ"
+        reviewed = "Hokkaido long-tailed tit on a branch in morning light"
+        with mock.patch.object(backend.PROMPT_HELPER, "translate_japanese") as translate:
+            job = self.wait_for(backend.start_generation({
+                "prompt": reviewed, "pre_enhancement_prompt": original, "prompt_is_final": True,
+                "model_id": backend.KREA_MODEL_ID, "width": 768, "height": 768,
+            })["id"])
+        self.assertEqual(job["state"], "complete", job.get("message"))
+        translate.assert_not_called()
+        self.assertEqual(job["generation"]["original_prompt"], original)
+        self.assertEqual(job["generation"]["improved_prompt"], reviewed)
+
+    def test_native_translation_handoff_persists_metrics_without_python_translation(self):
+        original = "シマエナガ"
+        translated = backend.JAPANESE_PROMPT_TERMS[original]
+        with mock.patch.object(backend.PROMPT_HELPER, "translate_japanese") as translate:
+            job = self.wait_for(backend.start_generation({
+                "prompt": translated, "pre_enhancement_prompt": original, "prompt_is_final": True,
+                "model_id": backend.KREA_MODEL_ID, "width": 768, "height": 768,
+                "native_translation_metrics": {"model": backend.JAPANESE_TRANSLATION_MODEL,
+                                               "token_count": 7, "tokens_per_second": 14, "total_time": 0.5},
+            })["id"])
+        self.assertEqual(job["state"], "complete", job.get("message"))
+        translate.assert_not_called()
+        saved = job["generation"]
+        self.assertEqual(saved["original_prompt"], original)
+        self.assertEqual(saved["improved_prompt"], translated)
+        self.assertEqual(saved["prompt_helper"]["model"], backend.JAPANESE_TRANSLATION_MODEL)
+        self.assertEqual(saved["prompt_helper"]["token_count"], 7)
+
+    def test_translation_failure_keeps_the_draft_and_prevents_generation(self):
+        original = "シマエナガ"
+        with mock.patch.object(backend.PROMPT_HELPER, "translate_japanese", side_effect=RuntimeError("Japanese translation unavailable")), \
+             mock.patch.object(backend.v1, "fake_test_image") as generate:
+            job = self.wait_for(backend.start_generation({
+                "prompt": original, "prompt_is_final": True, "prompt_helper_model": "off",
+                "model_id": backend.KREA_MODEL_ID, "width": 768, "height": 768,
+            })["id"])
+        self.assertEqual(job["state"], "error")
+        self.assertEqual(job["original_prompt"], original)
+        generate.assert_not_called()
+
     def test_metadata_persistence_and_seedvr2_child_lineage(self):
         project = backend.create_project("Krea Test")
         source_job = backend.start_generation(

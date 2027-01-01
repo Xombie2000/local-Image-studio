@@ -50,6 +50,18 @@ class ExplicitEnhancementTests(unittest.TestCase):
             self.assertIn("no useful changes", result["notice"])
             self.assertEqual(result["prompt_helper"]["model"], "exact-helper")
 
+    def test_krea_japanese_enhance_translates_before_optional_rewrite(self):
+        original = '看板には「東京駅」と書いてある、夜の街'
+        translated = backend.PromptHelperResult('A sign reading 「東京駅」 in a city at night.', model=backend.JAPANESE_TRANSLATION_MODEL)
+        wrong = backend.PromptHelperResult('A sign reading Tokyo Station in a city at night.', model="helper")
+        with patch.object(backend.PROMPT_HELPER, "translate_japanese", return_value=translated) as translate, \
+             patch.object(backend.PROMPT_HELPER, "improve", return_value=wrong) as improve:
+            result = backend.enhance_prompt({"prompt": original, "image_model_id": backend.KREA_MODEL_ID, "model_id": "helper"})
+        translate.assert_called_once_with(original, model_id="helper")
+        improve.assert_called_once_with(translated.prompt, "normal", model_id="helper")
+        self.assertTrue(result["enhanced"])
+        self.assertEqual(result["prompt"], translated.prompt)
+
     def test_final_prompt_disables_both_hidden_rewrite_paths_and_keeps_whitespace(self):
         original = "  current editor: 日本語\nexactly eight wheels; no visible weapons  "
         with patch.object(backend.v1, "model_is_installed", return_value=True):

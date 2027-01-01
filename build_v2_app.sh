@@ -7,31 +7,47 @@ BUILD_APP="$BUILD_ROOT/Local Image Studio.app"
 CONTENTS="$BUILD_APP/Contents"
 DESTINATION="$HOME/Applications/Local Image Studio.app"
 V1_FALLBACK="$HOME/Applications/Local Image Studio v1.app"
-MODE="${1:---install}"
+MODE="${1:---build-only}"
 SWIFTC="${LIS_SWIFTC:-/usr/bin/swiftc}"
 
-if [[ "$MODE" != "--install" && "$MODE" != "--build-only" ]]; then
-  print -u2 "Usage: $0 [--install|--build-only]"
+if [[ "$MODE" != "--install" && "$MODE" != "--build-only" && "$MODE" != "--preview" ]]; then
+  print -u2 "Usage: $0 [--install|--build-only|--preview]"
   exit 2
 fi
 
+if [[ "$MODE" == "--preview" ]]; then
+  BUILD_ROOT="$PROJECT_DIR/preview-build"
+  BUILD_APP="$BUILD_ROOT/Local Image Studio.app"
+  CONTENTS="$BUILD_APP/Contents"
+fi
+# Build directories only; never touch the installed application in preview mode.
 rm -rf "$BUILD_ROOT"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 
-"$SWIFTC" -parse-as-library -swift-version 5 -target arm64-apple-macos13.0 \
-  -framework AppKit -framework SwiftUI -framework UniformTypeIdentifiers \
+source "$PROJECT_DIR/macos/archive_flags.zsh"
+"$SWIFTC" "${archive_flags[@]}" -parse-as-library -swift-version 5 -target arm64-apple-macos13.0 \
+  -lsqlite3 -framework AppKit -framework SwiftUI -framework UniformTypeIdentifiers -framework AVKit -framework AVFoundation \
   "$PROJECT_DIR/macos/Localization.swift" \
   "$PROJECT_DIR/macos/Models.swift" \
-  "$PROJECT_DIR/macos/BackendController.swift" \
+  "$PROJECT_DIR/macos/BackendController.swift" "$PROJECT_DIR/macos/VideoJobs.swift" \
+  "$PROJECT_DIR/macos/NativePromptService.swift" \
+  "$PROJECT_DIR/macos/NativeLibrary.swift" \
   "$PROJECT_DIR/macos/StudioStore.swift" \
+  "$PROJECT_DIR/macos/VideoWorkspaceView.swift" \
   "$PROJECT_DIR/macos/ContentView.swift" \
   "$PROJECT_DIR/macos/LocalImageStudioApp.swift" \
   -o "$CONTENTS/MacOS/LocalImageStudio"
 
+cp "$prefix/webp/COPYING" "$CONTENTS/Resources/WebP-LICENSE.txt"
+cp "$prefix/libpng/LICENSE" "$CONTENTS/Resources/libpng-LICENSE.txt"
 cp "$PROJECT_DIR/macos/Info.plist" "$CONTENTS/Info.plist"
-cp "$PROJECT_DIR/backend.py" "$CONTENTS/Resources/backend.py"
-cp "$PROJECT_DIR/backend_v2.py" "$CONTENTS/Resources/backend_v2.py"
 cp "$PROJECT_DIR/mflux_worker.py" "$CONTENTS/Resources/mflux_worker.py"
+"$SWIFTC" -swift-version 5 -target arm64-apple-macos13.0 "$PROJECT_DIR/macos/VideoSupervisor.swift" -o "$CONTENTS/MacOS/VideoSupervisor"
+/usr/bin/codesign --force --sign - "$CONTENTS/MacOS/VideoSupervisor"
+if [[ "$MODE" == "--preview" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier local.ricknichols.LocalImageStudio.LTXPreview" "$CONTENTS/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :LISPreviewLibraryRoot string $PROJECT_DIR/.preview-library" "$CONTENTS/Info.plist"
+fi
 for LOCALIZATION in "$PROJECT_DIR"/macos/Resources/*.lproj; do
   cp -R "$LOCALIZATION" "$CONTENTS/Resources/"
 done
@@ -61,7 +77,7 @@ fi
 
 /usr/bin/codesign --force --sign - "$BUILD_APP" >/dev/null
 
-if [[ "$MODE" == "--build-only" ]]; then
+if [[ "$MODE" == "--build-only" || "$MODE" == "--preview" ]]; then
   print "Built SwiftUI preview: $BUILD_APP"
   exit 0
 fi

@@ -21,6 +21,7 @@ struct ProjectInfo: Codable, Identifiable, Hashable {
     var name: String
     var archived: Bool
     var generationCount: Int
+    var videoCount: Int? = nil
     let createdAt: String
     var updatedAt: String
 }
@@ -113,40 +114,44 @@ struct StorageInfo: Codable, Hashable {
 }
 
 struct BootstrapResponse: Codable {
+    var videos: [VideoAsset]? = nil
+    var videoCapabilities: VideoCapabilities? = nil
     let models: [ModelInfo]
-    let generations: [Generation]
-    let projects: [ProjectInfo]
+    var generations: [Generation]
+    var projects: [ProjectInfo]
     let loras: [LoRAInfo]
     let activeJob: GenerationJob?
     let modelStatus: ModelRuntimeStatus
-    let promptHelper: PromptHelperAvailability
+    var promptHelper: PromptHelperAvailability
     let storage: StorageInfo
 }
 
 struct GenerationJob: Codable, Identifiable {
+    var video: VideoAsset? = nil
+    var kind: String? = nil
     let id: String
-    let state: String
-    let phase: String?
-    let message: String
-    let createdAt: String?
-    let step: Int?
-    let steps: Int?
-    let variantIndex: Int?
-    let variantCount: Int?
-    let elapsed: Double?
-    let peakMemoryBytes: Int64?
-    let originalPrompt: String?
-    let improvedPrompt: String?
-    let promptNotice: String?
-    let promptHelper: PromptHelperMetrics?
-    let generation: Generation?
-    let generations: [Generation]?
-    let modelStatus: ModelRuntimeStatus?
+    var state: String
+    var phase: String?
+    var message: String
+    var createdAt: String?
+    var step: Int?
+    var steps: Int?
+    var variantIndex: Int?
+    var variantCount: Int?
+    var elapsed: Double?
+    var peakMemoryBytes: Int64?
+    var originalPrompt: String?
+    var improvedPrompt: String?
+    var promptNotice: String?
+    var promptHelper: PromptHelperMetrics?
+    var generation: Generation?
+    var generations: [Generation]?
+    var modelStatus: ModelRuntimeStatus?
     // Upscale-specific fields
-    let sourceGenerationId: String?
-    let scale: String?
-    let softness: Double?
-    let outputPath: String?
+    var sourceGenerationId: String?
+    var scale: String?
+    var softness: Double?
+    var outputPath: String?
 }
 
 struct UpscaleJob: Identifiable {
@@ -250,7 +255,7 @@ enum HelperPresentation {
         let provider: String?
         let modelID: String
         if parts.count == 3, parts[1].isEmpty {
-            provider = parts[0] == "lms" ? "LMS" : parts[0] == "omlx" ? "oMLX" : String(parts[0])
+            provider = parts[0] == "lms" ? "LMS" : parts[0] == "omlx" ? "oMLX" : parts[0] == "ollama" ? "Ollama" : String(parts[0])
             modelID = String(parts[2])
         } else {
             provider = nil
@@ -258,6 +263,8 @@ enum HelperPresentation {
         }
         let known = [
             "qwen/qwen3-4b-2507": "Qwen3 4B Instruct",
+            "qwen/qwen3.5-4b": "Qwen3.5 4B",
+            "qwen3.5-4b-mlx-4bit": "Qwen3.5 4B",
             "qwen3.6-35b-a3b-mlx": "Qwen3.6 35B A3B",
             "google/gemma-4-26b-a4b-qat": "Gemma 4 26B A4B",
             "ternary-bonsai-27b-mlx": "Ternary Bonsai 27B",
@@ -315,3 +322,53 @@ enum PromptEditorSizing {
         min(maximumManualHeight, max(minimumHeight, height))
     }
 }
+
+// Video records coexist with legacy image generations in the same library.
+enum MediaWorkspace: String, Codable { case images, videos }
+
+struct VideoAsset: Codable, Identifiable, Hashable {
+    let id: String
+    let projectId: String?
+    let parentId: String?
+    let sourceGenerationId: String?
+    let videoPath: String
+    let thumbnailPath: String
+    let importedFrom: String?
+    let createdAt: String
+    let prompt: String
+    let seed: Int?
+    let model: String
+    let quantization: String?
+    let generationTime: Double?
+    let duration: Double
+    let frames: Int
+    let fps: Double
+    let width: Int
+    let height: Int
+    let mode: String
+    let sourceImagePath: String?
+    let upscaleMethod: String?
+    let archived: Bool
+    var title: String { prompt.isEmpty ? URL(fileURLWithPath: importedFrom ?? videoPath).deletingPathExtension().lastPathComponent : prompt }
+    var summary: String { "\(width) × \(height) · \(String(format: "%.2f", duration)) s" }
+}
+
+struct VideoCapabilities: Codable {
+    let available: Bool
+    let model: String
+    let notice: String?
+    let aiUpscaleNotice: String?
+}
+
+struct VideoDraft: Codable {
+    var prompt = ""
+    var width = 960
+    var height = 512
+    var duration = 2
+    var seed = 42
+    var randomSeed = true
+    var referencePath: String?
+    var sourceGenerationId: String?
+    var projectId: String?
+}
+struct UnloadResponse: Codable { let ok: Bool; let modelStatus: ModelRuntimeStatus }
