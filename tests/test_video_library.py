@@ -35,6 +35,7 @@ class VideoLibraryTests(unittest.TestCase):
             for key, value in paths.items():
                 self.stack.enter_context(patch.object(module, key, value))
         self.stack.enter_context(patch.object(host, 'PROJECT_ARCHIVES_DIR', self.root/'pictures/Archives'))
+        self.stack.enter_context(patch.object(host, 'MFLUX_PYTHON', Path(sys.executable)))
         self.stack.enter_context(patch.object(host, 'JOBS', {}))
         self.stack.enter_context(patch.object(host, 'ACTIVE_JOB_ID', None))
         self.stack.enter_context(patch.object(host, 'WORKER', host.PersistentWorker()))

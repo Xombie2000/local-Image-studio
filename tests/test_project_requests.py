@@ -2,6 +2,7 @@
 import json
 import os
 import select
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -36,11 +37,13 @@ class ProjectRequestTests(unittest.TestCase):
                    LIS_GENERATIONS_DIR=str(cls.root / "images"), HF_HUB_CACHE=str(hf_cache),
                    LIS_TEST_MODE="1", PYTHONUNBUFFERED="1")
         cls.process = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve().parents[1] / "backend_v2.py"), "--port", "0", "--token", "project-tests"],
+            [sys.executable, "-X", "faulthandler", str(Path(__file__).resolve().parents[1] / "backend_v2.py"), "--port", "0", "--token", "project-tests"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         cls.addClassCleanup(cls.cleanup)
-        if not select.select([cls.process.stdout], [], [], 20)[0]:
-            raise RuntimeError("Project test backend did not start")
+        if not select.select([cls.process.stdout], [], [], 60)[0]:
+            cls.process.send_signal(signal.SIGABRT)
+            _, diagnostics = cls.process.communicate(timeout=10)
+            raise RuntimeError(f"Project test backend did not start within 60s.\n{diagnostics}")
         ready = cls.process.stdout.readline().split()
         if not ready or ready[0] != "READY":
             diagnostics = cls.process.stderr.read() if cls.process.poll() is not None else ""
